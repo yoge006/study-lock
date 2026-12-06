@@ -286,6 +286,7 @@
         h('li', null, 'Put the project URL and publishable key in config.js, then push.')),
       h('p', { class: 'muted' }, 'The full steps are in SETUP.md next to the site folder on your Mac.')]);
     else if (S.screen === 'signin') add(card, authForm());
+    else if (S.screen === 'newpass') add(card, newPassForm());
     else if (S.screen === 'denied') add(card, [
       h('p', null, 'This account is not on the allowed list for this site.'),
       h('p', { class: 'muted' }, 'Signed in as ' + ((S.user && S.user.email) || 'an unknown account') + '. If this is your account, add its address to the study_allowed table in Supabase.'),
@@ -302,20 +303,43 @@
     return h('div', { class: 'gate' }, card);
   }
   function authForm() {
-    var up = auth.mode === 'up', hint = installView();
+    var up = auth.mode === 'up', forgot = auth.mode === 'forgot', hint = installView();
+    var to = function (mode) { return function () { auth.mode = mode; auth.notice = null; S.authError = null; render(true); }; };
+    var link = function (label, mode) { return h('button', { class: 'linkbtn', type: 'button', disabled: auth.busy, onclick: to(mode) }, label); };
     return h('form', { class: 'authform', novalidate: true, onsubmit: submitAuth },
-      h('p', { class: 'muted' }, up ? 'Create an account with your email and a password.' : 'Sign in with your email and password.'),
+      h('p', { class: 'muted' }, forgot ? 'Enter your account email to get a link for setting a new password.' : up ? 'Create an account with your email and a password.' : 'Sign in with your email and password.'),
       h('div', { class: 'field' }, h('label', { for: 'auth-email' }, 'Email'),
         h('input', { id: 'auth-email', type: 'email', name: 'email', autocomplete: 'username', inputmode: 'email', autocapitalize: 'none', spellcheck: 'false', value: auth.email, oninput: function (ev) { auth.email = ev.target.value; } })),
-      h('div', { class: 'field' }, h('label', { for: 'auth-pass' }, 'Password'),
+      forgot ? null : h('div', { class: 'field' }, h('label', { for: 'auth-pass' }, 'Password'),
         h('input', { id: 'auth-pass', type: 'password', name: 'password', autocomplete: up ? 'new-password' : 'current-password', value: auth.password, oninput: function (ev) { auth.password = ev.target.value; } }),
-        up ? h('span', { class: 'hint' }, 'At least ' + PASS_MIN + ' characters.') : null),
+        up ? h('span', { class: 'hint' }, 'At least ' + PASS_MIN + ' characters.') : h('span', null, link('Forgot password?', 'forgot'))),
       S.authError ? h('p', { class: 'alert', role: 'alert' }, S.authError) : null,
       auth.notice ? h('p', { class: 'note', role: 'status' }, auth.notice) : null,
-      h('button', { class: 'btn', type: 'submit', disabled: auth.busy }, auth.busy ? 'Please wait…' : (up ? 'Create account' : 'Sign in')),
-      h('p', { class: 'muted' }, up ? 'Already have an account? ' : 'New here? ',
-        h('button', { class: 'linkbtn', type: 'button', disabled: auth.busy, onclick: function () { auth.mode = up ? 'in' : 'up'; auth.notice = null; S.authError = null; render(true); } }, up ? 'Sign in' : 'Create an account')),
+      h('button', { class: 'btn', type: 'submit', disabled: auth.busy }, auth.busy ? 'Please wait…' : forgot ? 'Send reset link' : up ? 'Create account' : 'Sign in'),
+      h('p', { class: 'muted' }, forgot ? 'Remembered it? ' : up ? 'Already have an account? ' : 'New here? ', forgot || up ? link('Sign in', 'in') : link('Create an account', 'up')),
       hint ? h('p', { class: 'muted' }, hint) : null);
+  }
+  // Shown after opening the link from a password-reset email.
+  function newPassForm() {
+    return h('form', { class: 'authform', novalidate: true, onsubmit: submitNewPass },
+      h('p', { class: 'muted' }, 'Choose a new password for ' + ((S.user && S.user.email) || 'your account') + '.'),
+      h('div', { class: 'field' }, h('label', { for: 'new-pass' }, 'New password'),
+        h('input', { id: 'new-pass', type: 'password', name: 'new-password', autocomplete: 'new-password', value: auth.password, oninput: function (ev) { auth.password = ev.target.value; } }),
+        h('span', { class: 'hint' }, 'At least ' + PASS_MIN + ' characters.')),
+      S.authError ? h('p', { class: 'alert', role: 'alert' }, S.authError) : null,
+      h('button', { class: 'btn', type: 'submit', disabled: auth.busy }, auth.busy ? 'Please wait…' : 'Save password and continue'));
+  }
+  function submitNewPass(ev) {
+    ev.preventDefault();
+    if (auth.busy) return;
+    var pw = auth.password; S.authError = null;
+    if (pw.length < PASS_MIN) { S.authError = 'Choose a password of at least ' + PASS_MIN + ' characters.'; render(true); return; }
+    auth.busy = true; render(true);
+    sb.auth.updateUser({ password: pw }).then(function (r) {
+      auth.busy = false;
+      if (r.error) { S.authError = authMessage(r.error); render(true); return; }
+      auth.password = ''; S.screen = 'loading'; render(true); enter();
+    }, function (e) { auth.busy = false; S.authError = navigator.onLine === false ? 'You are offline. Connect and try again.' : ((e && e.message) || 'Could not reach the server.'); render(true); });
   }
   function authMessage(err) {
     var m = (err && err.message) || '';
@@ -323,19 +347,30 @@
     if (/email not confirmed/i.test(m)) return 'Confirm your email first: open the link in the confirmation email, then sign in.';
     if (/already registered/i.test(m)) return 'This email already has an account. Sign in instead.';
     if ((err && err.status === 429) || /rate limit/i.test(m)) return 'Too many attempts. Wait a few minutes and try again.';
+    if (/not authorized/i.test(m)) return 'This site cannot send email to that address yet.';
     if (/signups? (are )?(not allowed|disabled)/i.test(m)) return 'Creating accounts is switched off for this site.';
     return m || 'Something went wrong. Try again.';
   }
   function submitAuth(ev) {
     ev.preventDefault();
     if (auth.busy) return;
-    var up = auth.mode === 'up', email = auth.email.trim(), pw = auth.password;
+    var up = auth.mode === 'up', forgot = auth.mode === 'forgot', email = auth.email.trim(), pw = auth.password;
     S.authError = null; auth.notice = null;
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) S.authError = 'Enter a valid email address.';
+    else if (forgot) { /* email only */ }
     else if (!pw) S.authError = 'Enter your password.';
     else if (up && pw.length < PASS_MIN) S.authError = 'Choose a password of at least ' + PASS_MIN + ' characters.';
     if (S.authError) { render(true); return; }
     auth.busy = true; render(true);
+    if (forgot) {
+      sb.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname }).then(function (r) {
+        auth.busy = false;
+        if (r.error) S.authError = authMessage(r.error);
+        else { auth.mode = 'in'; auth.notice = 'If ' + email + ' has an account, a link to set a new password is on its way. Open the link, then choose your new password.'; }
+        render(true);
+      }, function (e) { auth.busy = false; S.authError = navigator.onLine === false ? 'You are offline. Connect and try again.' : ((e && e.message) || 'Could not reach the server.'); render(true); });
+      return;
+    }
     var call = up ? sb.auth.signUp({ email: email, password: pw, options: { emailRedirectTo: location.origin + location.pathname } })
                   : sb.auth.signInWithPassword({ email: email, password: pw });
     call.then(function (r) {
@@ -747,14 +782,16 @@
     S.mode = 'cloud';
     var err = /[?#&]error_description=([^&]+)/.exec(location.href);
     if (err) S.authError = decodeURIComponent(err[1].replace(/\+/g, ' '));
+    var recovering = /[#?&]type=recovery(&|$)/.test(location.href); // arrived from a password-reset email; read before the library clears the address
     sb = window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey);
     var res = await sb.auth.getSession(), session = res.data && res.data.session;
     sb.auth.onAuthStateChange(function (event, sess) {
       // Do not call Supabase from inside this callback; defer the work.
       if (event === 'SIGNED_IN' && sess && !S.user) setTimeout(function () { S.user = { id: sess.user.id, email: sess.user.email }; enter(); }, 0);
+      if (event === 'PASSWORD_RECOVERY' && sess) setTimeout(function () { S.user = S.user || { id: sess.user.id, email: sess.user.email }; if (S.screen !== 'newpass') { S.screen = 'newpass'; render(true); } }, 0);
       if (event === 'SIGNED_OUT' && S.user) setTimeout(function () { location.reload(); }, 0);
     });
-    if (session) { S.user = { id: session.user.id, email: session.user.email }; await enter(); }
+    if (session) { S.user = { id: session.user.id, email: session.user.email }; if (recovering) { S.screen = 'newpass'; render(true); } else await enter(); }
     else { S.screen = 'signin'; render(true); }
   }
   start();
