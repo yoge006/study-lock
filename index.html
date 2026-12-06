@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Study Lock</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700&family=IBM+Plex+Mono:wght@500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root {
+  /* Layout: a locked gate first; once open, a thin bar over a full-height view (the study tool, or the resource list beside a viewer). */
+  --bg: #f1f3f8; --surface: #ffffff; --ink: #141a2e; --muted: #586181; --line: #d8ddea;
+  --accent: #2a45d4; --accent-ink: #ffffff; --bad: #b3322c; --bar: #131a3c; --bar-ink: #eef1ff; --bar-muted: #a9b3dc;
+  --font-display: "Archivo", "Helvetica Neue", Arial, sans-serif;
+  --font-body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root { color-scheme: dark; --bg: #0d1020; --surface: #161a2f; --ink: #e7eaf7; --muted: #99a2c2; --line: #29304f;
+    --accent: #8fa1ff; --accent-ink: #0d1020; --bad: #f0837c; --bar: #1b2350; --bar-ink: #f0f2ff; --bar-muted: #aeb8e2; }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--ink); font-family: var(--font-body); font-size: 16px; line-height: 1.5; -webkit-font-smoothing: antialiased; }
+h1, h2 { font-family: var(--font-display); margin: 0; text-wrap: balance; }
+p { margin: 0; }
+[hidden] { display: none !important; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+
+.gate { min-height: 100%; display: flex; align-items: center; justify-content: center; padding: 24px 16px; }
+.card { width: 100%; max-width: 400px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 28px; display: flex; flex-direction: column; gap: 16px; }
+.card h1 { font-size: 1.5rem; }
+.card .sub { color: var(--muted); }
+form { display: flex; flex-direction: column; gap: 14px; }
+label { font-weight: 600; font-size: 0.92rem; }
+.field { display: flex; flex-direction: column; gap: 6px; }
+input[type="password"], input[type="search"] { font: inherit; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); width: 100%; }
+.check { font-weight: 400; display: flex; align-items: center; gap: 8px; }
+.btn { font: inherit; font-weight: 600; cursor: pointer; border-radius: 8px; padding: 10px 18px; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-ink); }
+.btn:disabled { opacity: 0.5; cursor: wait; }
+.err { color: var(--bad); min-height: 1.5em; }
+
+.shell { height: 100%; display: flex; flex-direction: column; }
+.bar { background: var(--bar); color: var(--bar-ink); display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; padding: 8px 16px; }
+.bar .brand { font-family: var(--font-display); font-weight: 700; margin-right: 6px; }
+.bar nav { display: flex; gap: 4px; flex: 1; }
+.tab { font: inherit; color: var(--bar-muted); background: transparent; border: 0; border-bottom: 2px solid transparent; padding: 6px 10px; cursor: pointer; }
+.tab[aria-current="page"] { color: var(--bar-ink); border-bottom-color: var(--bar-ink); font-weight: 600; }
+.tab.lock { border: 1px solid var(--bar-muted); border-radius: 8px; color: var(--bar-ink); }
+.view { flex: 1; min-height: 0; }
+#appframe { width: 100%; height: 100%; border: 0; display: block; background: var(--bg); }
+
+.res { height: 100%; display: grid; grid-template-columns: minmax(240px, 340px) minmax(0, 1fr); }
+@media (max-width: 760px) { .res { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(160px, 40%) minmax(0, 1fr); } }
+.list { border-right: 1px solid var(--line); background: var(--surface); display: flex; flex-direction: column; min-height: 0; }
+.list .head { padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; border-bottom: 1px solid var(--line); }
+.list h2 { font-size: 1.05rem; }
+.items { overflow-y: auto; padding: 6px 8px 16px; display: flex; flex-direction: column; gap: 2px; }
+.folder { font-size: 0.78rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); padding: 12px 8px 4px; overflow-wrap: anywhere; }
+.item { font: inherit; text-align: left; background: transparent; color: var(--ink); border: 0; border-radius: 6px; padding: 8px; cursor: pointer; display: flex; justify-content: space-between; gap: 12px; }
+.item:hover, .item[aria-current="true"] { background: var(--bg); }
+.item .nm { overflow-wrap: anywhere; }
+.item .sz { color: var(--muted); font-family: var(--font-mono); font-size: 0.8rem; white-space: nowrap; }
+.empty { color: var(--muted); padding: 16px; max-width: 60ch; }
+.viewer { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.viewer .vhead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--surface); }
+.viewer .vname { font-weight: 600; overflow-wrap: anywhere; }
+.viewer a.dl { color: var(--accent); }
+.vbody { flex: 1; min-height: 0; overflow: auto; }
+.vbody iframe { width: 100%; height: 100%; border: 0; display: block; background: #fff; }
+.vbody img { max-width: 100%; display: block; margin: 16px auto; }
+.vbody pre { margin: 0; padding: 18px 20px; font-family: var(--font-mono); font-size: 0.9rem; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 90ch; }
+</style>
+</head>
+<body>
+
+<div class="gate" id="gate">
+  <div class="card">
+    <h1>Study Lock</h1>
+    <p class="sub" id="gatemsg">This site is locked. Enter the passphrase to open it.</p>
+    <form id="form">
+      <div class="field">
+        <label for="pass">Passphrase</label>
+        <input type="password" id="pass" autocomplete="current-password" required>
+      </div>
+      <label class="check" for="stay"><input type="checkbox" id="stay"> Stay unlocked on this browser</label>
+      <button class="btn" type="submit" id="go">Unlock</button>
+      <p class="err" id="err" role="alert"></p>
+    </form>
+  </div>
+</div>
+
+<div class="shell" id="shell" hidden>
+  <div class="bar">
+    <span class="brand">Study Lock</span>
+    <nav>
+      <button class="tab" type="button" id="tab-study" aria-current="page">Study</button>
+      <button class="tab" type="button" id="tab-res">Resources</button>
+    </nav>
+    <button class="tab lock" type="button" id="lockbtn">Lock site</button>
+  </div>
+  <div class="view" id="view-study"><iframe id="appframe" title="Study Lock timer and log"></iframe></div>
+  <div class="view" id="view-res" hidden>
+    <div class="res">
+      <div class="list">
+        <div class="head">
+          <h2>Resources</h2>
+          <input type="search" id="filter" placeholder="Filter by name" aria-label="Filter resources by name">
+        </div>
+        <div class="items" id="items"></div>
+      </div>
+      <div class="viewer">
+        <div class="vhead" id="vhead" hidden><span class="vname" id="vname"></span><a class="dl" id="vdl" href="#">Download</a></div>
+        <div class="vbody" id="vbody"><p class="empty">Pick a file on the left to open it here.</p></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+  var KEY_STORE = 'studylock.sitekey';
+  var enc = new TextEncoder(), dec = new TextDecoder();
+  var meta = null, key = null, manifest = { files: [] }, openUrl = null, appUrl = null;
+  var $ = function (id) { return document.getElementById(id); };
+
+  function fromB64(s) { var b = atob(s), u = new Uint8Array(b.length); for (var i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; }
+  function toB64(u) { var s = ''; for (var i = 0; i < u.length; i++) s += String.fromCharCode(u[i]); return btoa(s); }
+  function store(kind) { try { return window[kind]; } catch (e) { return null; } }
+  function getSaved() { var v = null; ['sessionStorage', 'localStorage'].forEach(function (k) { try { v = v || store(k).getItem(KEY_STORE); } catch (e) {} }); return v; }
+  function clearSaved() { ['sessionStorage', 'localStorage'].forEach(function (k) { try { store(k).removeItem(KEY_STORE); } catch (e) {} }); }
+
+  // Passphrase -> PBKDF2 master -> HMAC("enc") -> AES-GCM key. Only the encrypted files are ever on the server.
+  async function rawKeyFrom(pass) {
+    var base = await crypto.subtle.importKey('raw', enc.encode(pass), 'PBKDF2', false, ['deriveBits']);
+    var master = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: fromB64(meta.salt), iterations: meta.iter, hash: 'SHA-256' }, base, 256);
+    var hk = await crypto.subtle.importKey('raw', master, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    return new Uint8Array(await crypto.subtle.sign('HMAC', hk, enc.encode('enc')));
+  }
+  function importKey(raw) { return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']); }
+  function open(buf) { var u = new Uint8Array(buf); return crypto.subtle.decrypt({ name: 'AES-GCM', iv: u.subarray(0, 12) }, key, u.subarray(12)); }
+  async function keyWorks() { try { return dec.decode(await open(fromB64(meta.check))) === 'study-lock-ok'; } catch (e) { return false; } }
+  async function fetchOpen(path) { var r = await fetch(path, { cache: 'no-cache' }); if (!r.ok) throw new Error('missing ' + path); return open(await r.arrayBuffer()); }
+
+  function fmtSize(n) { return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(0) + ' KB' : (n / 1048576).toFixed(1) + ' MB'; }
+
+  function showTab(which) {
+    var res = which === 'resources';
+    $('view-study').hidden = res; $('view-res').hidden = !res;
+    $('tab-study').setAttribute('aria-current', res ? 'false' : 'page');
+    $('tab-res').setAttribute('aria-current', res ? 'page' : 'false');
+    if ((location.hash === '#resources') !== res) { try { history.replaceState(null, '', res ? '#resources' : location.pathname); } catch (e) {} }
+  }
+
+  function renderList() {
+    var box = $('items'), q = $('filter').value.trim().toLowerCase(); box.textContent = '';
+    var files = manifest.files.filter(function (f) { return !q || f.name.toLowerCase().indexOf(q) >= 0; });
+    if (!manifest.files.length) { var p = document.createElement('p'); p.className = 'empty'; p.textContent = 'No resources yet. Put files in the resources folder on your Mac and run publish.sh.'; box.appendChild(p); return; }
+    if (!files.length) { var p2 = document.createElement('p'); p2.className = 'empty'; p2.textContent = 'No file name contains that text.'; box.appendChild(p2); return; }
+    var last = null;
+    files.forEach(function (f) {
+      var cut = f.name.lastIndexOf('/'), folder = cut < 0 ? 'Top level' : f.name.slice(0, cut), base = f.name.slice(cut + 1);
+      if (folder !== last) { var hd = document.createElement('div'); hd.className = 'folder'; hd.textContent = folder; box.appendChild(hd); last = folder; }
+      var b = document.createElement('button'); b.type = 'button'; b.className = 'item'; b.dataset.id = f.id;
+      var nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = base;
+      var sz = document.createElement('span'); sz.className = 'sz'; sz.textContent = fmtSize(f.size);
+      b.appendChild(nm); b.appendChild(sz);
+      b.addEventListener('click', function () { openFile(f, b); });
+      box.appendChild(b);
+    });
+  }
+
+  async function openFile(f, btn) {
+    var body = $('vbody');
+    Array.prototype.forEach.call(document.querySelectorAll('.item[aria-current]'), function (x) { x.removeAttribute('aria-current'); });
+    if (btn) btn.setAttribute('aria-current', 'true');
+    $('vhead').hidden = false; $('vname').textContent = f.name;
+    body.textContent = ''; var wait = document.createElement('p'); wait.className = 'empty'; wait.textContent = 'Opening…'; body.appendChild(wait);
+    try {
+      var plain = await fetchOpen('data/r/' + f.id + '.bin');
+      if (openUrl) URL.revokeObjectURL(openUrl);
+      openUrl = URL.createObjectURL(new Blob([plain], { type: f.type || 'application/octet-stream' }));
+      var dl = $('vdl'); dl.href = openUrl; dl.setAttribute('download', f.name.split('/').pop());
+      body.textContent = '';
+      var t = f.type || '';
+      if (/^text\/(plain|markdown|csv)/.test(t) || /^application\/json/.test(t)) { var pre = document.createElement('pre'); pre.textContent = dec.decode(plain); body.appendChild(pre); }
+      else if (/^image\//.test(t)) { var img = document.createElement('img'); img.src = openUrl; img.alt = f.name; body.appendChild(img); }
+      else if (t === 'application/pdf' || t === 'text/html') { var fr = document.createElement('iframe'); fr.src = openUrl; fr.title = f.name; body.appendChild(fr); }
+      else { var p = document.createElement('p'); p.className = 'empty'; p.textContent = 'This file type cannot be shown here. Use Download.'; body.appendChild(p); }
+    } catch (e) {
+      body.textContent = ''; var er = document.createElement('p'); er.className = 'empty'; er.textContent = 'This file could not be opened. Reload the page and try again; if it still fails, run publish.sh again.'; body.appendChild(er);
+    }
+  }
+
+  async function enter() {
+    $('gate').hidden = true; $('shell').hidden = false;
+    showTab(location.hash === '#resources' ? 'resources' : 'study');
+    try {
+      var html = await fetchOpen('data/app.bin');
+      appUrl = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+      $('appframe').src = appUrl;
+    } catch (e) { $('view-study').textContent = 'The study tool could not be loaded. Run publish.sh again.'; }
+    try { manifest = JSON.parse(dec.decode(await fetchOpen('data/manifest.bin'))); } catch (e) { manifest = { files: [] }; }
+    renderList();
+    setInterval(function () { try { var t = $('appframe').contentDocument.title; if (t && document.title !== t) document.title = t; } catch (e) {} }, 1000);
+  }
+
+  async function start() {
+    $('tab-study').addEventListener('click', function () { showTab('study'); });
+    $('tab-res').addEventListener('click', function () { showTab('resources'); });
+    $('filter').addEventListener('input', renderList);
+    $('lockbtn').addEventListener('click', function () { clearSaved(); location.reload(); });
+    window.addEventListener('hashchange', function () { if (key) showTab(location.hash === '#resources' ? 'resources' : 'study'); });
+
+    try {
+      var r = await fetch('site.json', { cache: 'no-cache' });
+      if (!r.ok) throw new Error('none');
+      meta = await r.json();
+    } catch (e) {
+      $('gatemsg').textContent = 'This site has no content yet. Run publish.sh on your Mac to set the passphrase and upload it.';
+      $('form').hidden = true; return;
+    }
+    if (!(window.crypto && crypto.subtle)) { $('gatemsg').textContent = 'This browser cannot unlock the site. Open it over https in a current browser.'; $('form').hidden = true; return; }
+
+    var saved = getSaved();
+    if (saved) { try { key = await importKey(fromB64(saved)); if (await keyWorks()) { enter(); return; } } catch (e) {} key = null; clearSaved(); }
+
+    $('form').addEventListener('submit', async function (ev) {
+      ev.preventDefault();
+      var go = $('go'), err = $('err'); err.textContent = ''; go.disabled = true; go.textContent = 'Unlocking…';
+      try {
+        var raw = await rawKeyFrom($('pass').value);
+        key = await importKey(raw);
+        if (!(await keyWorks())) { key = null; throw new Error('wrong'); }
+        try { store('sessionStorage').setItem(KEY_STORE, toB64(raw)); if ($('stay').checked) store('localStorage').setItem(KEY_STORE, toB64(raw)); } catch (e) {}
+        $('pass').value = '';
+        enter();
+      } catch (e) {
+        err.textContent = 'That passphrase does not open this site. Check for typos and try again.';
+        go.disabled = false; go.textContent = 'Unlock';
+      }
+    });
+    $('pass').focus();
+  }
+  start();
+})();
+</script>
+</body>
+</html>
