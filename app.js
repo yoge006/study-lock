@@ -4,6 +4,10 @@
 
   var CFG = window.STUDY_LOCK_CONFIG || {};
   var IS_LOCAL = /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
+  // Installing as a phone app: Android and desktop Chrome offer a prompt; iOS has only Share > Add to Home Screen.
+  var STANDALONE = !!((window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true);
+  var IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  var installEvt = null;
   var BUCKET = 'study-resources', MAX_FILE = 50 * 1024 * 1024;
   var MIN_NOTE = 15, MIN_REASON = 10, MIN_RECALL = 30;
   var LS_LOCAL = 'studylock.local', LS_DRAFT = 'studylock.draft', LS_CHIME = 'studylock.chime';
@@ -260,11 +264,15 @@
     else if (S.screen === 'signin') add(card, [
       h('p', { class: 'muted' }, 'Sign in with the Google account this site was set up for.'),
       h('button', { class: 'btn gbtn', type: 'button', onclick: signIn }, googleMark(), 'Sign in with Google'),
-      S.authError ? h('p', { class: 'alert' }, S.authError) : null]);
+      S.authError ? h('p', { class: 'alert' }, S.authError) : null, installView() ? h('p', { class: 'muted' }, installView()) : null]);
     else if (S.screen === 'denied') add(card, [
       h('p', null, 'This Google account is not on the allowed list for this site.'),
       h('p', { class: 'muted' }, 'Signed in as ' + ((S.user && S.user.email) || 'an unknown account') + '. If this is your account, add its address to the study_allowed table in Supabase.'),
       btn('Sign out', 'quiet', signOut)]);
+    else if (S.screen === 'broken' && navigator.onLine === false) add(card, [
+      h('p', null, 'You are offline.'),
+      h('p', { class: 'muted' }, 'Study Lock needs a connection to load and save your log. It will reload by itself when the connection is back.'),
+      h('div', { class: 'row' }, btn('Try again', '', function () { location.reload(); }))]);
     else if (S.screen === 'broken') add(card, [
       h('p', null, 'You are signed in, but the database did not answer as expected.'),
       h('p', { class: 'alert' }, S.authError || 'Unknown error'),
@@ -297,7 +305,13 @@
   function footView() {
     var c = h('input', { type: 'checkbox', id: 'chime', checked: chimeOn(), onchange: function (ev) { try { localStorage.setItem(LS_CHIME, ev.target.checked ? '1' : '0'); } catch (e) {} } });
     return h('footer', { class: 'foot' }, h('span', null, pending ? 'Saving…' : (S.mode === 'cloud' ? 'All changes are saved to your account.' : 'Saved in this browser only.')),
-      h('label', { for: 'chime' }, c, ' Chime when a block ends'));
+      installView(), h('label', { for: 'chime' }, c, ' Chime when a block ends'));
+  }
+  function installView() {
+    if (STANDALONE) return null;
+    if (installEvt) return h('button', { class: 'btn quiet small', type: 'button', onclick: function () { var e = installEvt; installEvt = null; e.prompt(); render(true); } }, 'Install as an app');
+    if (IS_IOS) return h('span', null, 'To install on this phone: tap Share, then Add to Home Screen.');
+    return null;
   }
   function counter(len, min) { return h('span', { class: 'count' }, len >= min ? 'Ready to save' : (min - len) + ' more characters needed'); }
   function setCount(el, len, min) { el.textContent = len >= min ? 'Ready to save' : (min - len) + ' more characters needed'; }
@@ -655,6 +669,10 @@
 
   async function start() {
     setInterval(tick, 1000);
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || IS_LOCAL)) navigator.serviceWorker.register('sw.js').catch(function () {});
+    window.addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); installEvt = e; render(true); });
+    window.addEventListener('appinstalled', function () { installEvt = null; STANDALONE = true; render(true); });
+    window.addEventListener('online', function () { if (S.screen === 'broken') location.reload(); });
     window.addEventListener('hashchange', function () { var v = location.hash.replace('#', ''); if (S.screen === 'app' && VIEWS[v] && v !== ui.view) go(v); });
     document.addEventListener('visibilitychange', function () {
       if (document.hidden || S.screen !== 'app') return;

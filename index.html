@@ -2,7 +2,16 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#131a3c" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1b2350" media="(prefers-color-scheme: dark)">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Study Lock">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <meta name="robots" content="noindex, nofollow">
 <title>Study Lock</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -31,6 +40,10 @@
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; min-height: 100%; }
+html { -webkit-text-size-adjust: 100%; }
+/* Dark strip behind the phone's status bar when the app runs full screen. */
+body::before { content: ""; position: fixed; top: 0; left: 0; right: 0; height: env(safe-area-inset-top, 0px); background: var(--lock-bg); z-index: 20; }
+button, summary, label, a { touch-action: manipulation; }
 body { background: var(--bg); color: var(--ink); font-family: var(--font-body); font-size: 16px; line-height: 1.5; -webkit-font-smoothing: antialiased; }
 h1, h2, h3 { font-family: var(--font-display); text-wrap: balance; margin: 0; }
 h1 { font-size: 1.5rem; font-weight: 700; letter-spacing: -0.01em; }
@@ -42,7 +55,7 @@ a { color: var(--accent); text-underline-offset: 2px; }
 [hidden] { display: none !important; }
 
 /* Bar */
-.bar { background: var(--lock-bg); color: var(--lock-ink); display: flex; flex-wrap: wrap; align-items: center; gap: 4px 20px; padding: 8px 20px; }
+.bar { background: var(--lock-bg); color: var(--lock-ink); display: flex; flex-wrap: wrap; align-items: center; gap: 4px 20px; padding: calc(8px + env(safe-area-inset-top, 0px)) max(20px, env(safe-area-inset-right, 0px)) 8px max(20px, env(safe-area-inset-left, 0px)); }
 .bar .brand { font-family: var(--font-display); font-weight: 700; font-size: 1.05rem; }
 .bar nav { display: flex; flex-wrap: wrap; gap: 2px; flex: 1; }
 .tab { font: inherit; color: var(--lock-muted); background: transparent; border: 0; border-bottom: 2px solid transparent; padding: 6px 10px; cursor: pointer; }
@@ -50,7 +63,7 @@ a { color: var(--accent); text-underline-offset: 2px; }
 .bar .who { color: var(--lock-muted); font-size: 0.88rem; overflow-wrap: anywhere; }
 .bar .out { font: inherit; font-size: 0.9rem; color: var(--lock-ink); background: transparent; border: 1px solid var(--lock-line); border-radius: 8px; padding: 5px 12px; cursor: pointer; }
 
-.wrap { max-width: 1000px; margin: 0 auto; padding: 24px 20px 56px; display: flex; flex-direction: column; gap: 22px; }
+.wrap { max-width: 1000px; margin: 0 auto; padding: 24px max(20px, env(safe-area-inset-right, 0px)) calc(56px + env(safe-area-inset-bottom, 0px)) max(20px, env(safe-area-inset-left, 0px)); display: flex; flex-direction: column; gap: 22px; }
 .top { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px 32px; }
 .top .dateline { color: var(--muted); }
 .stats { display: flex; flex-wrap: wrap; gap: 8px 28px; margin: 0; }
@@ -80,6 +93,7 @@ a { color: var(--accent); text-underline-offset: 2px; }
 
 .btn { font: inherit; font-weight: 600; cursor: pointer; border-radius: 8px; padding: 9px 16px; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-ink); }
 .btn:hover:not(:disabled) { filter: brightness(1.08); }
+.btn:active:not(:disabled) { filter: brightness(0.92); }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .btn.quiet { background: transparent; color: var(--ink); border-color: var(--line); font-weight: 500; }
 .btn.danger { background: transparent; color: var(--bad); border-color: var(--bad); }
@@ -196,12 +210,37 @@ details.dayrow .body { padding: 12px 0 2px 2ch; display: flex; flex-direction: c
 .foot label { font-weight: 400; display: inline-flex; align-items: center; gap: 8px; }
 
 /* Sign-in and setup screens */
-.gate { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px 16px; }
+.gate { min-height: 100vh; min-height: 100dvh; display: flex; align-items: center; justify-content: center; padding: calc(24px + env(safe-area-inset-top, 0px)) 16px calc(24px + env(safe-area-inset-bottom, 0px)); }
 .card { width: 100%; max-width: 440px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 28px; display: flex; flex-direction: column; gap: 16px; }
 .card ol { margin: 0; padding-left: 1.2em; display: flex; flex-direction: column; gap: 6px; color: var(--muted); }
 .gbtn { display: inline-flex; align-items: center; justify-content: center; gap: 10px; }
 .gbtn svg { width: 18px; height: 18px; background: #fff; border-radius: 3px; padding: 1px; }
 @media (prefers-reduced-motion: no-preference) { .pbar i { transition: width 1s linear; } }
+
+/* Phone: the five views move to a bar at the bottom, within thumb reach. */
+@media (max-width: 640px) {
+  .bar { gap: 4px 12px; }
+  .bar .who { flex: 1; min-width: 0; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; overflow-wrap: normal; }
+  .bar nav { position: fixed; left: 0; right: 0; bottom: 0; z-index: 10; flex: none; flex-wrap: nowrap; gap: 0; background: var(--lock-bg); border-top: 1px solid var(--lock-line);
+    padding: 0 env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
+  .bar nav .tab { flex: 1 1 0; min-width: 0; min-height: 52px; padding: 6px 2px; font-size: 0.82rem; border-bottom: 0; border-top: 2px solid transparent; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bar nav .tab[aria-current="page"] { border-top-color: var(--lock-ink); }
+  .wrap { padding-top: 18px; padding-bottom: calc(84px + env(safe-area-inset-bottom, 0px)); gap: 18px; }
+  .panel { padding: 16px; } .now { padding: 18px; }
+}
+/* Touch screens: controls at least 44px tall, and 16px text in fields so iOS does not zoom the page on focus. */
+@media (pointer: coarse) {
+  body { -webkit-tap-highlight-color: transparent; }
+  .btn, .daytab, .bar .out, select, input[type="text"], input[type="number"], input[type="search"] { min-height: 44px; }
+  .btn.small { min-height: 40px; padding: 8px 12px; }
+  textarea, .efields textarea, input[type="text"], input[type="number"], input[type="search"], select { font-size: 16px; }
+  details.dayrow summary, .foot label { min-height: 44px; }
+  .links a { padding: 8px 0; }
+}
+/* While the on-screen keyboard is up, the bottom bar steps aside. */
+@media (max-width: 640px) and (pointer: coarse) {
+  body:has(textarea:focus, input[type="text"]:focus, input[type="number"]:focus, input[type="search"]:focus) .bar nav { display: none; }
+}
 </style>
 </head>
 <body>
