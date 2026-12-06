@@ -28,7 +28,9 @@
   function addDays(s, n) { var d = parseDate(s); d.setDate(d.getDate() + n); return dateStr(d); }
   function dayDiff(a, b) { return Math.round((parseDate(a) - parseDate(b)) / 86400000); }
   function fmtDate(s, long) { return parseDate(s).toLocaleDateString(undefined, long ? { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' } : { weekday: 'short', day: 'numeric', month: 'short' }); }
-  function fmtTime(ts) { return new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); }
+  function fmtTime(ts) { return new Date(ts).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true }); } // always with AM or PM
+  function fmtRange(a, b) { var x = fmtTime(a), y = fmtTime(b); return (x.slice(-2) === y.slice(-2) ? x.slice(0, -3) : x) + '–' + y; }
+  function hmMin(hm) { return +hm.slice(0, 2) * 60 + +hm.slice(3, 5); }
   function fmtHM(st) { var d = new Date(); d.setHours(+st.slice(0, 2), +st.slice(3, 5), 0, 0); return fmtTime(d.getTime()); }
   function short(t, n) { t = String(t); return t.length > n ? t.slice(0, n - 1).trim() + '…' : t; }
   function fmtDur(min) { min = Math.round(min); var hh = Math.floor(min / 60), m = min % 60; return hh ? (hh + 'h ' + pad(m) + 'm') : (m + 'm'); }
@@ -155,6 +157,12 @@
       for (d = 0; d < 7; d++) if (TIME_RE.test(String(raw.starts[d]))) { st[d] = String(raw.starts[d]); any = true; }
       if (any) out.starts = st;
     }
+    var bz = raw.busy; // hours on set weekdays when study is not possible, such as office hours
+    if (bz && typeof bz === 'object' && Array.isArray(bz.days) && TIME_RE.test(String(bz.from)) && TIME_RE.test(String(bz.to)) && bz.from < bz.to) {
+      var bd = [0, 1, 2, 3, 4, 5, 6].filter(function (x) { return bz.days.indexOf(x) >= 0; });
+      if (bd.length) out.busy = { days: bd, from: bz.from, to: bz.to, label: String(bz.label || '').trim().slice(0, 30) || 'Office' };
+    }
+    if (TIME_RE.test(String(raw.late))) out.late = raw.late; // do not plan study after this time
     if (raw.auto && typeof raw.auto === 'object') { // auto-plan: on or off, and the last date it has settled
       out.auto = { on: !!raw.auto.on }; if (typeof raw.auto.until === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.auto.until)) out.auto.until = raw.auto.until;
     }
@@ -163,7 +171,7 @@
 
   // ---------- State ----------
   var S = { screen: 'loading', user: null, mode: null, schedule: null, days: {}, library: { folders: [], links: [], notes: [] }, fresh: false, saveError: null, authError: null, files: null, fileError: null, fileBusy: false };
-  var ui = { view: 'today', breaking: false, showAll: false, open: {}, calMonth: null, calSel: null, mark: null, dayEdit: null, week: null, subs: null, starts: null, setup: null, weekDirty: false, startEdit: false, startNew: null, note: null, autoSkip: {}, autoReplan: false, autoMsg: null, dow: new Date().getDay(), confirmDel: null, importMsg: null, lib: { folder: null, form: null, a: '', b: '', msg: null, err: null } };
+  var ui = { view: 'today', breaking: false, showAll: false, open: {}, calMonth: null, calSel: null, mark: null, dayEdit: null, week: null, subs: null, starts: null, setup: null, weekDirty: false, startEdit: false, startNew: null, note: null, autoSkip: {}, autoReplan: false, autoMsg: null, busy: null, busyMsg: null, busyErr: null, dow: new Date().getDay(), confirmDel: null, importMsg: null, lib: { folder: null, form: null, a: '', b: '', msg: null, err: null } };
   var drafts = { note: '', reason: '', recall: '' };
   var sb = null, writeChain = Promise.resolve(), pending = 0, audio = null, chimeAt = 0, lastSig = '', lastPhase = '', lastWd = '', lastToday = '', lastTimes = '', shownErr = null, notesDirty = false, noteTimer = null;
 
@@ -209,11 +217,24 @@
     var d = S.days[date]; if (d && TIME_RE.test(String(d.start))) return d.start;
     var st = S.schedule && S.schedule.starts; return (st && st[parseDate(date).getDay()]) || null;
   }
+  function busyOn(dow) { var b = S.schedule && S.schedule.busy; return b && b.days.indexOf(dow) >= 0 ? b : null; }
+  function busyOf(date) { return busyOn(parseDate(date).getDay()); }
+  // Lay blocks out from a start time, in minutes from midnight. A block that would run into the busy hours starts after
+  // them instead; a break that lands there is dropped (gap). The first block after the busy hours is flagged (office).
+  function flow(start, blocks, bz) {
+    var c = hmMin(start), bf = bz ? hmMin(bz.from) : 0, bt = bz ? hmMin(bz.to) : 0, jumped = false;
+    return blocks.map(function (b) {
+      var w;
+      if (bz && c < bt && c + b.minutes > bf) { c = bt; w = b.kind === 'break' ? { from: c, to: c, gap: true } : { from: c, to: c + b.minutes }; if (!jumped) { w.office = true; jumped = true; } }
+      else w = { from: c, to: c + b.minutes };
+      c = w.to; return w;
+    });
+  }
+  function flowEnd(start, blocks, bz) { var e = null; flow(start, blocks, bz).forEach(function (w, i) { if (blocks[i].kind === 'study' && (e === null || w.to > e)) e = w.to; }); return e; }
   function windows(date) {
     var st = startOf(date); if (!st) return null;
-    var t = parseDate(date); t.setHours(+st.slice(0, 2), +st.slice(3, 5), 0, 0);
-    var c = t.getTime(), out = {};
-    planOf(date).forEach(function (b) { out[b.id] = { from: c, to: c + b.minutes * 60000 }; c += b.minutes * 60000; });
+    var base = parseDate(date).getTime(), plan = planOf(date), out = {};
+    flow(st, plan, busyOf(date)).forEach(function (w, i) { out[plan[i].id] = { from: base + w.from * 60000, to: base + w.to * 60000, gap: !!w.gap, office: !!w.office }; });
     return out;
   }
   // A block right now: live, done, broken, skipped, missed (marked by hand), moved, overdue (its planned time is over),
@@ -229,6 +250,7 @@
     var d = getDay(date), win = date === todayStr() ? windows(date) : null, next = null, missed = [], worked = true, lastEnd = 0, n = now();
     planOf(date).forEach(function (b) {
       var s = stateOf(b, d, win), e = d.entries[b.id];
+      if (win && win[b.id] && win[b.id].gap) return; // a break swallowed by office hours is never offered
       if (b.kind === 'study') {
         worked = s === 'done' || s === 'broken'; lastEnd = worked && e ? (e.endedAt || 0) : 0;
         if (s === 'overdue') missed.push(b); else if (!next && (s === 'pending' || s === 'late')) next = b;
@@ -356,12 +378,12 @@
     mutateDay(to, function (d) { d.plan = clone(planOf(to)).concat(copies).slice(0, 40); });
     mutateDay(wd, function (d) { blocks.forEach(function (b) { d.entries[b.id] = closedEntry(b, 'moved'); d.entries[b.id].movedTo = to; }); });
   }
-  function setStart(wd, v, every) {
+  function setStart(wd, v, days) { // days: the weekdays to set it for, or null for this one date
     if (!TIME_RE.test(String(v))) return;
     ui.startEdit = false; ui.startNew = null;
-    if (!every) { mutateDay(wd, function (x) { x.start = v; }); return; }
-    var st = {}, d; for (d = 0; d < 7; d++) st[d] = v;
-    S.schedule.starts = st; ui.starts = ui.weekDirty && ui.starts ? clone(st) : null;
+    if (!days) { mutateDay(wd, function (x) { x.start = v; }); return; }
+    var st = clone(S.schedule.starts || {}); days.forEach(function (d) { st[d] = v; });
+    S.schedule.starts = st; if (ui.weekDirty && ui.starts) days.forEach(function (d) { ui.starts[d] = v; }); else ui.starts = null;
     saveSettings();
     if (S.days[wd] && S.days[wd].start) mutateDay(wd, function (x) { x.start = null; }); else render(true);
   }
@@ -412,7 +434,7 @@
   }
 
   // ---------- Render ----------
-  function go(view) { flushNotes(); ui.view = view; ui.setup = null; ui.autoMsg = null; ui.autoReplan = false; try { history.replaceState(null, '', '#' + view); } catch (e) {} if (view === 'resources') loadFiles(); render(true); window.scrollTo(0, 0); }
+  function go(view) { flushNotes(); ui.view = view; ui.setup = null; ui.autoMsg = null; ui.autoReplan = false; ui.busy = null; ui.busyMsg = null; ui.busyErr = null; try { history.replaceState(null, '', '#' + view); } catch (e) {} if (view === 'resources') loadFiles(); render(true); window.scrollTo(0, 0); }
 
   function render(force) {
     var wd = S.screen === 'app' ? workDate() : '', phase = S.screen === 'app' ? phaseOf(getDay(wd)) : '';
@@ -574,11 +596,26 @@
       h('dl', { class: 'stats' }, stat('Studied today', fmtDur(studiedMin(day)) + ' of ' + fmtDur(targetOf(wd))), stat('Blocks closed', doneCount(day) + ' of ' + plan.filter(isStudy).length), stat('Streak', n + (n === 1 ? ' day' : ' days'))));
     return [top, missedNote(wd), autoNote(), startPrompt(wd, plan), nowPanel(day, plan, wd, pd, prev), h('div', { class: 'cols' }, todayPanel(day, plan, wd), h('div', { style: 'display:flex;flex-direction:column;gap:22px;min-width:0' }, sitesPanel(), prevPanel(day, pd, prev, wd), upcomingPanel(wd)))];
   }
+  // Hour, minute and AM/PM as three lists, so the half of the day is never left to guesswork. Gives 'HH:MM', or '' for none.
+  function timePick(id, value, onchange, allowNone) {
+    var has = TIME_RE.test(String(value)), H = has ? +value.slice(0, 2) : 9, i, list = [];
+    var st = { h: has ? String(H % 12 || 12) : (allowNone ? '' : '9'), m: has ? value.slice(3, 5) : '00', ap: H >= 12 ? 'PM' : 'AM' };
+    var emit = function () { onchange(st.h === '' ? '' : pad((+st.h % 12) + (st.ap === 'PM' ? 12 : 0)) + ':' + st.m); };
+    for (i = 0; i < 60; i += 5) list.push(pad(i)); if (list.indexOf(st.m) < 0) { list.push(st.m); list.sort(); }
+    return h('span', { class: 'timepick' },
+      h('select', { id: id, 'aria-label': 'Hour', value: st.h, onchange: function (ev) { st.h = ev.target.value; emit(); } }, allowNone ? h('option', { value: '' }, 'None') : null,
+        [12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map(function (x) { return h('option', { value: String(x) }, String(x)); })),
+      h('select', { id: id + '-m', 'aria-label': 'Minute', value: st.m, onchange: function (ev) { st.m = ev.target.value; emit(); } }, list.map(function (x) { return h('option', { value: x }, x); })),
+      h('select', { id: id + '-ap', 'aria-label': 'AM or PM', value: st.ap, onchange: function (ev) { st.ap = ev.target.value; emit(); } }, h('option', { value: 'AM' }, 'AM'), h('option', { value: 'PM' }, 'PM')));
+  }
   function startForm(wd, cur) {
-    if (ui.startNew == null) ui.startNew = cur || '09:00';
+    var bz = busyOf(wd), dow = parseDate(wd).getDay(), week = dow >= 1 && dow <= 5;
+    if (ui.startNew == null) ui.startNew = cur || (bz ? bz.to : '09:00');
     return h('div', { class: 'formrow' },
-      h('div', { class: 'field' }, h('label', { for: 'start-new' }, 'Start time'), h('input', { type: 'time', id: 'start-new', value: ui.startNew, oninput: function (ev) { ui.startNew = ev.target.value; } })),
-      btn('Use every day', 'small', function () { setStart(wd, ui.startNew, true); }), btn('Only today', 'quiet small', function () { setStart(wd, ui.startNew, false); }),
+      h('div', { class: 'field' }, h('label', { for: 'start-new' }, 'Start time'), timePick('start-new', ui.startNew, function (v) { ui.startNew = v; })),
+      btn('Use every day', 'small', function () { setStart(wd, ui.startNew, [0, 1, 2, 3, 4, 5, 6]); }),
+      btn(week ? 'Monday to Friday only' : 'Saturday and Sunday only', 'quiet small', function () { setStart(wd, ui.startNew, week ? [1, 2, 3, 4, 5] : [0, 6]); }),
+      btn('Only today', 'quiet small', function () { setStart(wd, ui.startNew, null); }),
       cur ? btn('Cancel', 'quiet small', function () { ui.startEdit = false; ui.startNew = null; render(true); }) : null);
   }
   function startPrompt(wd, plan) { // shown until the day has a start time; without one nothing can be marked missed during the day
@@ -665,7 +702,7 @@
 
   function blockRows(day, plan, showState, wd) {
     var isToday = showState && wd === todayStr(), win = isToday ? windows(wd) : null, ag = isToday ? agenda(wd) : null;
-    var canAct = isToday && !day.active && !recallDue(wd, day);
+    var canAct = isToday && !day.active && !recallDue(wd, day), bz = isToday ? busyOf(wd) : null;
     var ul = h('ul', { class: 'blocks' }), off = 0, nextId = null;
     if (ag) nextId = ag.next ? ag.next.id : null;
     else plan.forEach(function (b) { if (!nextId && !day.entries[b.id] && !(day.active && day.active.id === b.id)) nextId = b.id; });
@@ -682,8 +719,10 @@
         else if (b.id === nextId && !day.active) pill = s === 'late' && study ? h('span', { class: 'pill open' }, 'Late') : h('span', { class: 'pill next' }, 'Next');
         else pill = h('span', { class: 'pill' }, 'Waiting');
       } else pill = h('span', { class: 'when' }, fmtDur(b.minutes));
+      if (w && w.office && bz) add(ul, h('li', { class: 'officerow' }, bz.label + ', ' + fmtHM(bz.from) + ' to ' + fmtHM(bz.to) + '. No study blocks in these hours.'));
+      if (w && w.gap) return; // a break that fell inside those hours
       var li = h('li', { class: b.kind === 'break' ? 'break' : '' },
-        h('span', { class: 'when', title: w ? fmtTime(w.from) + ' to ' + fmtTime(w.to) : null }, w ? fmtTime(w.from) : fmtOffset(off) + '–' + fmtOffset(off + b.minutes)),
+        h('span', { class: 'when' }, w ? fmtRange(w.from, w.to) : (showState ? fmtDur(b.minutes) : fmtOffset(off) + '–' + fmtOffset(off + b.minutes))),
         h('span', null, h('span', { class: 'name' }, b.title), study ? [' ', chip(b.track)] : null), pill);
       if (showState && e && e.learnt) add(li, h('p', { class: 'note' }, e.learnt));
       if (showState && e && e.status === 'broken' && e.reason) add(li, h('p', { class: 'note' }, 'Reason: ' + e.reason));
@@ -1028,6 +1067,43 @@
     });
     if (!n) out.why.push(!enough ? 'There are fewer than 3 days of record so far, so every subject keeps its usual share.' : 'Time per subject is in balance, so no blocks are swapped.');
 
+    // Fit: a day must end by the stop time, around any office hours. What does not fit moves to a day with room.
+    if (S.schedule.busy || S.schedule.late) {
+      var late = hmMin(S.schedule.late || '23:00'), over = [], moved = 0, left = [];
+      var endOf = function (date, blocks) { var st = startOf(date); return st ? flowEnd(st, blocks, busyOf(date)) : null; };
+      var tidy = function (blocks) { var res = []; blocks.forEach(function (b) { if (b.kind === 'break' && (!res.length || res[res.length - 1].kind === 'break')) return; res.push(b); }); if (res.length && res[res.length - 1].kind === 'break') res.pop(); return res; };
+      out.days.forEach(function (day) {
+        if (day.fixed) return; var e, guard = 0;
+        while ((e = endOf(day.date, day.blocks)) !== null && e > late && guard++ < 40) {
+          var idx = -1; day.blocks.forEach(function (b, k) { if (b.kind === 'study' && !isRecallBlock(b, subs)) idx = k; });
+          if (idx < 0) break;
+          over.push({ b: day.blocks.splice(idx, 1)[0], from: day.date }); day.blocks = tidy(day.blocks); day.cut = true;
+        }
+      });
+      var room = out.days.filter(function (day) { return !day.fixed && !day.cut && startOf(day.date) && !(S.days[day.date] && S.days[day.date].mark && S.days[day.date].mark.type === 'off'); })
+        ;
+      var studyMin = function (day) { return day.blocks.filter(isStudy).reduce(function (x, b) { return x + b.minutes; }, 0); };
+      room.forEach(function (day) { day.cap = Math.max(studyMin(day) * 1.5, studyMin(day) + 60); }); // a day takes on at most half as much again
+      over.reverse().forEach(function (o) {
+        // days without office hours first, and among them the lightest day, so the extra work is spread
+        room.sort(function (x, y) { return (busyOf(x.date) ? 1 : 0) - (busyOf(y.date) ? 1 : 0) || studyMin(x) - studyMin(y) || (x.date < y.date ? -1 : 1); });
+        var ok = room.some(function (day) {
+          if (studyMin(day) + o.b.minutes > day.cap) return false;
+          var at = day.blocks.length, brk = day.blocks.filter(function (b) { return b.kind === 'break'; })[0], trial = [];
+          day.blocks.forEach(function (b, k) { if (at === day.blocks.length && b.kind === 'study' && isRecallBlock(b, subs)) at = k; });
+          day.blocks.slice(0, at).concat([o.b], day.blocks.slice(at)).forEach(function (b) { // keep a break between two study blocks when the day uses breaks
+            if (brk && b.kind === 'study' && trial.length && trial[trial.length - 1].kind === 'study') trial.push({ id: newId(), kind: 'break', track: 'rest', title: brk.title, minutes: brk.minutes, task: brk.task || '', links: [] });
+            trial.push(b);
+          });
+          var e2 = endOf(day.date, trial); if (e2 === null || e2 > late) return false;
+          o.b._why = 'From ' + fmtDate(o.from); o.b.id = newId(); day.blocks = trial; moved++; return true;
+        });
+        if (!ok) left.push(o.b.title);
+      });
+      if (over.length) out.why.push(over.length + (over.length === 1 ? ' block does' : ' blocks do') + ' not fit before ' + fmtHM(S.schedule.late || '23:00') + (S.schedule.busy ? ' around your ' + S.schedule.busy.label.toLowerCase() + ' hours' : '') + '.'
+        + (moved ? ' ' + moved + (moved === 1 ? ' is' : ' are') + ' moved to a day with room.' : '') + (left.length ? ' ' + left.length + (left.length === 1 ? ' is' : ' are') + ' left out this week: ' + left.slice(0, 4).join('; ') + (left.length > 4 ? ' and more' : '') + '.' : ''));
+    }
+
     // 4. Shorter blocks when blocks are often stopped early.
     if (started >= 4 && brokenN >= 3 && brokenN / started >= 0.3) {
       spent.sort(function (a, b) { return a - b; });
@@ -1138,7 +1214,7 @@
     var dirty = function () { ui.weekDirty = true; var sv = $('save-week'), ds = $('discard-week'); if (sv) sv.disabled = false; if (ds) ds.disabled = false; };
     var order = [1, 2, 3, 4, 5, 6, 0], dow = ui.dow, wd = workDate();
     var save = function () {
-      var next = cleanSchedule({ subjects: ui.subs, week: ui.week, starts: ui.starts, since: sinceDate(), auto: S.schedule.auto }); S.schedule = next; S.fresh = false; ui.week = clone(next.week); ui.subs = clone(next.subjects); ui.starts = clone(next.starts || {}); ui.weekDirty = false; ui.importMsg = null;
+      var next = cleanSchedule({ subjects: ui.subs, week: ui.week, starts: ui.starts, since: sinceDate(), auto: S.schedule.auto, busy: S.schedule.busy, late: S.schedule.late }); S.schedule = next; S.fresh = false; ui.week = clone(next.week); ui.subs = clone(next.subjects); ui.starts = clone(next.starts || {}); ui.weekDirty = false; ui.importMsg = null;
       saveSettings(); render(true);
     };
     var file = h('input', { type: 'file', id: 'import-file', accept: '.json,application/json', hidden: true, onchange: function (ev) {
@@ -1160,14 +1236,14 @@
           h('button', { class: 'btn quiet', type: 'button', id: 'discard-week', disabled: !ui.weekDirty, onclick: function () { ui.week = null; ui.subs = null; ui.starts = null; ui.importMsg = null; render(true); } }, 'Discard changes'))),
       ui.importMsg ? h('p', { class: 'note' }, ui.importMsg) : null,
       started && dow === parseDate(wd).getDay() ? h('p', { class: 'note' }, 'Today has already started, so changes to ' + DOW[dow] + ' apply from next week. To change the rest of today, use Change today’s schedule.') : null,
-      autoPanel(),
+      autoPanel(), officePanel(),
       h('section', { class: 'panel' },
         h('div', { class: 'daytabs', role: 'group', 'aria-label': 'Day of the week' }, order.map(function (d) {
           return h('button', { class: 'daytab', type: 'button', 'aria-pressed': d === dow ? 'true' : 'false', onclick: function () { ui.dow = d; render(true); } }, DOW[d]); })),
         h('div', { class: 'formrow' },
-          h('div', { class: 'field' }, h('label', { for: 'start-' + dow }, DOW[dow] + ' starts at'), h('input', { type: 'time', id: 'start-' + dow, value: ui.starts[dow] || '',
-            oninput: function (ev) { if (TIME_RE.test(ev.target.value)) ui.starts[dow] = ev.target.value; else delete ui.starts[dow]; dirty(); } })),
-          h('p', { class: 'hint grow' }, 'With a start time each block gets a clock time, and a block not locked by its end is marked missed. Leave it empty for no clock times.')),
+          h('div', { class: 'field' }, h('label', { for: 'start-' + dow }, DOW[dow] + ' starts at'), timePick('start-' + dow, ui.starts[dow] || '',
+            function (v) { if (TIME_RE.test(v)) ui.starts[dow] = v; else delete ui.starts[dow]; ui.weekDirty = true; render(true); }, true)),
+          h('p', { class: 'hint grow' }, dayHint(dow))),
         blockEditor(ui.week[dow], 'w' + dow, dirty, ui.subs),
         h('div', { class: 'row' }, dow >= 1 && dow <= 5 ? btn('Copy ' + DOW[dow] + ' to the other weekdays', 'quiet small', function () {
           for (var d = 1; d <= 5; d++) if (d !== dow) { ui.week[d] = ui.week[dow].map(function (b) { var c = clone(b); c.id = newId(); return c; }); if (ui.starts[dow]) ui.starts[d] = ui.starts[dow]; else delete ui.starts[d]; }
@@ -1178,6 +1254,40 @@
         h('div', { class: 'row' }, btn('Build a new plan from questions…', 'quiet small', function () {
           ui.setup = newSetup(); var names = S.schedule.subjects.filter(function (x) { return x.name.toLowerCase() !== 'review'; }).map(function (x) { return x.name; }).slice(0, 6);
           if (names.length) ui.setup.subjects = names; render(true); window.scrollTo(0, 0); })))];
+  }
+  function dayHint(dow) { // where a weekday runs to, given its start time and the office hours
+    var st = ui.starts[dow], blocks = ui.week[dow], bz = busyOn(dow), late = S.schedule.late;
+    if (!st) return 'Choose a start time and each block gets a clock time; a block not locked by its end is marked missed. None means no clock times.';
+    if (!blocks.some(isStudy)) return 'No study blocks on this day.';
+    var f = flow(st, blocks, bz), end = flowEnd(st, blocks, bz), jump = -1, at = function (m) { return fmtHM(pad(Math.floor(m / 60) % 24) + ':' + pad(m % 60)); };
+    f.forEach(function (w, i) { if (w.office) jump = i; });
+    var before = jump < 0 ? 0 : blocks.slice(0, jump).filter(isStudy).length, after = jump < 0 ? 0 : blocks.slice(jump).filter(isStudy).length;
+    return 'Runs from ' + at(f[0].from) + ' to ' + at(end) + (end >= 1440 ? ' the next day' : '') + '.'
+      + (jump >= 0 ? ' ' + bz.label + ' hours (' + fmtHM(bz.from) + ' to ' + fmtHM(bz.to) + ') are skipped: ' + (before ? before + (before === 1 ? ' block' : ' blocks') + ' before, ' : '') + after + (after === 1 ? ' block' : ' blocks') + ' after.' : '')
+      + (end >= 1440 ? ' That runs past midnight. Start earlier or plan less on this day.' : (late && end > hmMin(late) ? ' That is later than your stop time of ' + fmtHM(late) + '.' : ''));
+  }
+  function officePanel() {
+    var b = S.schedule.busy, f = ui.busy || (ui.busy = b ? { days: b.days.slice(), from: b.from, to: b.to, label: b.label, late: S.schedule.late || '23:00' }
+      : { days: [1, 2, 3, 4, 5], from: '09:00', to: '18:00', label: 'Office', late: S.schedule.late || '23:00' });
+    var save = function () {
+      ui.busyMsg = null;
+      if (!f.days.length) { ui.busyErr = 'Pick at least one day.'; render(true); return; }
+      if (!(f.from < f.to)) { ui.busyErr = 'The end time must be after the start time, on the same day.'; render(true); return; }
+      S.schedule.busy = { days: f.days.slice().sort(), from: f.from, to: f.to, label: f.label.trim().slice(0, 30) || 'Office' }; S.schedule.late = f.late;
+      ui.busy = null; ui.busyErr = null; ui.busyMsg = 'Saved. Blocks on those days are now placed around these hours.'; saveSettings(); render(true);
+    };
+    return h('section', { class: 'panel' }, h('div', { class: 'calhead' }, h('h2', null, 'Office or other fixed hours'), h('span', { class: 'pill' + (b ? ' done' : '') }, b ? 'Set' : 'Not set')),
+      h('p', { class: 'sub' }, 'Hours on set days when you cannot study. Blocks on those days are placed around them: what fits before, the rest after. Auto-plan moves blocks that do not fit before your stop time to a day with room.'),
+      h('div', { class: 'daytabs', role: 'group', 'aria-label': 'Days with these hours' }, [1, 2, 3, 4, 5, 6, 0].map(function (d) {
+        return h('button', { class: 'daytab', type: 'button', 'aria-pressed': f.days.indexOf(d) >= 0 ? 'true' : 'false', onclick: function () { var i = f.days.indexOf(d); if (i >= 0) f.days.splice(i, 1); else f.days.push(d); render(true); } }, DOW[d]); })),
+      h('div', { class: 'formrow' },
+        h('div', { class: 'field' }, h('label', { for: 'bz-from' }, 'From'), timePick('bz-from', f.from, function (v) { f.from = v; })),
+        h('div', { class: 'field' }, h('label', { for: 'bz-to' }, 'To'), timePick('bz-to', f.to, function (v) { f.to = v; })),
+        h('div', { class: 'field' }, h('label', { for: 'bz-late' }, 'Stop studying by'), timePick('bz-late', f.late, function (v) { f.late = v; })),
+        h('div', { class: 'field grow' }, h('label', { for: 'bz-label' }, 'Name'), h('input', { type: 'text', id: 'bz-label', maxlength: '30', value: f.label, oninput: function (ev) { f.label = ev.target.value; } }))),
+      ui.busyErr ? h('p', { class: 'alert', role: 'alert' }, ui.busyErr) : null, ui.busyMsg ? h('p', { class: 'note', role: 'status' }, ui.busyMsg) : null,
+      h('div', { class: 'row' }, btn('Save hours', '', save),
+        b ? btn('Remove these hours', 'quiet', function () { delete S.schedule.busy; ui.busy = null; ui.busyErr = null; ui.busyMsg = 'Removed. Blocks follow the start time only.'; saveSettings(); render(true); }) : null));
   }
   function subjectEditor(subs, week, dirty) {
     var box = h('div', { class: 'subjects' });
@@ -1218,7 +1328,7 @@
     return { schedule: cleanSchedule({ subjects: subs, week: week, starts: starts }) };
   }
   function applySchedule(next, msg) {
-    next.since = sinceDate(); if (S.schedule && S.schedule.auto) next.auto = S.schedule.auto;
+    next.since = sinceDate(); if (S.schedule) ['auto', 'busy', 'late'].forEach(function (k) { if (S.schedule[k]) next[k] = S.schedule[k]; });
     S.schedule = next; S.fresh = false; ui.week = null; ui.subs = null; ui.starts = null; ui.weekDirty = false;
     saveSettings();
     go('schedule'); ui.importMsg = msg; render(true);
@@ -1248,7 +1358,7 @@
             return h('button', { class: 'daytab', type: 'button', 'aria-pressed': f.days[d] ? 'true' : 'false', onclick: function () { f.days[d] = !f.days[d]; render(true); } }, DOW[d]); }))),
         h('div', { class: 'field' }, h('h2', null, '3. When, and how long each day?'),
           h('div', { class: 'formrow' },
-            h('div', { class: 'field' }, h('label', { for: 'su-start' }, 'Start time'), h('input', { type: 'time', id: 'su-start', value: f.start, oninput: function (ev) { f.start = ev.target.value; } })),
+            h('div', { class: 'field' }, h('label', { for: 'su-start' }, 'Start time'), timePick('su-start', f.start, function (v) { f.start = v; })),
             h('div', { class: 'field' }, h('label', { for: 'su-hours' }, 'Study time a day'), h('select', { id: 'su-hours', value: String(f.hours), onchange: function (ev) { f.hours = +ev.target.value; } },
               opt([1, 1.5, 2, 3, 4, 5, 6], f.hours, function (v) { return fmtDur(v * 60); }))),
             h('div', { class: 'field' }, h('label', { for: 'su-block' }, 'Length of one block'), h('select', { id: 'su-block', value: String(f.block), onchange: function (ev) { f.block = +ev.target.value; } },
