@@ -108,6 +108,21 @@
     });
     return out.length ? out : clone(LEGACY_SUBJECTS);
   }
+  var ID_RE = /^[A-Za-z0-9_-]{1,24}$/, MAX_DEPTH = 4;
+  function cleanLibrary(raw) {
+    var folders = [], links = [], ids = {};
+    ((raw && Array.isArray(raw.folders)) ? raw.folders : []).slice(0, 300).forEach(function (f) {
+      if (!f || typeof f.id !== 'string' || !ID_RE.test(f.id) || ids[f.id]) return;
+      ids[f.id] = 1; folders.push({ id: f.id, name: String(f.name || '').trim().slice(0, 60) || 'Untitled', parent: typeof f.parent === 'string' ? f.parent : null });
+    });
+    folders.forEach(function (f) { if (f.parent && (!ids[f.parent] || f.parent === f.id)) f.parent = null; });
+    folders.forEach(function (f) { var seen = {}, x = f; while (x && x.parent) { if (seen[x.id]) { f.parent = null; break; } seen[x.id] = 1; x = folders.filter(function (y) { return y.id === x.parent; })[0]; } }); // no loops
+    ((raw && Array.isArray(raw.links)) ? raw.links : []).slice(0, 2000).forEach(function (l) {
+      if (!l || !/^https?:\/\/\S+$/.test(String(l.url))) return;
+      links.push({ id: typeof l.id === 'string' && ID_RE.test(l.id) ? l.id : newId(), folder: typeof l.folder === 'string' && ids[l.folder] ? l.folder : null, title: String(l.title || '').trim().slice(0, 140) || String(l.url).slice(0, 140), url: String(l.url).slice(0, 2000) });
+    });
+    return { folders: folders, links: links };
+  }
   function cleanBlock(b, subs) {
     if (!Array.isArray(subs)) subs = subjects(); // also true when called from Array.map, which passes an index here
     var kind = b && b.kind === 'break' ? 'break' : 'study';
@@ -124,12 +139,14 @@
       var list = raw.week[d]; if (!Array.isArray(list)) list = [];
       week[d] = list.slice(0, 40).map(function (b) { return cleanBlock(b, subs); }).map(function (b) { if (seen[b.id]) b.id = newId(); seen[b.id] = 1; return b; });
     }
-    return { v: 2, subjects: subs, week: week };
+    var out = { v: 2, subjects: subs, week: week };
+    if (typeof raw.since === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.since)) out.since = raw.since; // first day the plan counts from
+    return out;
   }
 
   // ---------- State ----------
-  var S = { screen: 'loading', user: null, mode: null, schedule: null, days: {}, fresh: false, saveError: null, authError: null, files: null, fileError: null, fileBusy: false };
-  var ui = { view: 'today', breaking: false, showAll: false, open: {}, calMonth: null, calSel: null, mark: null, dayEdit: null, week: null, subs: null, setup: null, weekDirty: false, dow: new Date().getDay(), confirmDel: null, importMsg: null };
+  var S = { screen: 'loading', user: null, mode: null, schedule: null, days: {}, library: { folders: [], links: [] }, fresh: false, saveError: null, authError: null, files: null, fileError: null, fileBusy: false };
+  var ui = { view: 'today', breaking: false, showAll: false, open: {}, calMonth: null, calSel: null, mark: null, dayEdit: null, week: null, subs: null, setup: null, weekDirty: false, dow: new Date().getDay(), confirmDel: null, importMsg: null, lib: { folder: null, form: null, a: '', b: '', msg: null, err: null } };
   var drafts = { note: '', reason: '', recall: '' };
   var sb = null, writeChain = Promise.resolve(), pending = 0, audio = null, chimeAt = 0, lastSig = '', lastPhase = '', lastWd = '', lastToday = '';
 
@@ -164,6 +181,19 @@
     }
     return n;
   }
+  // Missed blocks. A finished day counts from the day the plan started; an "Off day" mark excuses it.
+  function sinceDate() {
+    if (S.schedule && S.schedule.since) return S.schedule.since;
+    var k, first = null; for (k in S.days) if ((hasEntries(S.days[k]) || S.days[k].active) && (!first || k < first)) first = k;
+    return first || todayStr();
+  }
+  function missedOf(date, wd) { // study blocks planned for a past day that were never locked
+    if (date >= wd || date >= todayStr() || date < sinceDate()) return [];
+    var d = S.days[date] || {};
+    if (d.mark && d.mark.type === 'off') return [];
+    return planOf(date).filter(function (b) { return b.kind === 'study' && !(d.entries && d.entries[b.id]) && !(d.active && d.active.id === b.id); });
+  }
+  function missedLabel(date, miss) { return studiedMin(S.days[date] || {}) > 0 || doneCount(S.days[date] || {}) > 0 ? miss.length + ' missed' : 'Missed'; }
   function phaseOf(d) { return !d.active ? 'idle' : (now() < d.active.endsAt ? 'running' : 'ended'); }
 
   // ---------- Storage back ends ----------
@@ -178,13 +208,14 @@
     },
     saveDay: async function (date, data) { var r = await sb.from('study_days').upsert({ user_id: S.user.id, day: date, data: data, updated_at: new Date().toISOString() }); if (r.error) throw r.error; },
     saveSchedule: async function (data) { var r = await sb.from('study_schedule').upsert({ user_id: S.user.id, data: data, updated_at: new Date().toISOString() }); if (r.error) throw r.error; },
-    listFiles: async function () {
-      var r = await sb.storage.from(BUCKET).list(S.user.id, { limit: 1000, sortBy: { column: 'name', order: 'asc' } }); if (r.error) throw r.error;
-      return (r.data || []).filter(function (f) { return f.id; }).map(function (f) { return { name: f.name, size: (f.metadata && f.metadata.size) || 0, at: f.updated_at || f.created_at }; });
+    path: function (name, folder) { return S.user.id + '/' + (folder ? folder + '/' : '') + name; },
+    listFiles: async function (folder) {
+      var r = await sb.storage.from(BUCKET).list(S.user.id + (folder ? '/' + folder : ''), { limit: 1000, sortBy: { column: 'name', order: 'asc' } }); if (r.error) throw r.error;
+      return (r.data || []).filter(function (f) { return f.id && f.name.charAt(0) !== '.'; }).map(function (f) { return { name: f.name, size: (f.metadata && f.metadata.size) || 0, at: f.updated_at || f.created_at }; });
     },
-    upload: async function (file, name) { var r = await sb.storage.from(BUCKET).upload(S.user.id + '/' + name, file, { upsert: true, contentType: file.type || 'application/octet-stream' }); if (r.error) throw r.error; },
-    fileUrl: async function (name) { var r = await sb.storage.from(BUCKET).createSignedUrl(S.user.id + '/' + name, 3600); if (r.error) throw r.error; return r.data.signedUrl; },
-    removeFile: async function (name) { var r = await sb.storage.from(BUCKET).remove([S.user.id + '/' + name]); if (r.error) throw r.error; }
+    upload: async function (file, name, folder) { var r = await sb.storage.from(BUCKET).upload(Cloud.path(name, folder), file, { upsert: true, contentType: file.type || 'application/octet-stream' }); if (r.error) throw r.error; },
+    fileUrl: async function (name, folder) { var r = await sb.storage.from(BUCKET).createSignedUrl(Cloud.path(name, folder), 3600); if (r.error) throw r.error; return r.data.signedUrl; },
+    removeFile: async function (name, folder) { var r = await sb.storage.from(BUCKET).remove([Cloud.path(name, folder)]); if (r.error) throw r.error; }
   };
   var Local = { // only used when the page is opened from localhost with no Supabase settings
     read: function () { try { return JSON.parse(localStorage.getItem(LS_LOCAL) || '{}') || {}; } catch (e) { return {}; } },
@@ -210,6 +241,9 @@
     queue(function () { var data = S.days[date]; return store().saveDay(date, data).then(function () { if (S.days[date] === data) setUnsaved(date, null); }); });
   }
   function resend() { var u = unsaved(), k; for (k in u) saveDay(k); }
+  // The schedule row also carries the resource library (folders and saved links), so no extra table is needed.
+  function settingsDoc() { var o = clone(S.schedule); o.library = S.library; return o; }
+  function saveSettings() { queue(function () { return store().saveSchedule(settingsDoc()); }); }
   function mutateDay(date, fn) {
     var d = clone(getDay(date)); fn(d);
     if (!d.plan && (hasEntries(d) || d.active)) d.plan = clone(tmpl(date)); // freeze the plan once the day has started
@@ -226,6 +260,7 @@
     for (k in u) { S.days[k] = u[k]; saveDay(k); } // this device's unsent changes win and are sent again
     S.schedule = cleanSchedule(all.schedule);
     S.fresh = !S.schedule; // no plan saved yet: the app opens on the plan setup
+    S.library = cleanLibrary(all.schedule && all.schedule.library);
     if (!S.schedule) { S.schedule = defaultSchedule(); }
   }
   function loadDraft(key) { try { var d = JSON.parse(localStorage.getItem(LS_DRAFT) || 'null'); return d && d.key === key ? d.text : ''; } catch (e) { return ''; } }
@@ -445,7 +480,7 @@
     var top = h('div', { class: 'top' },
       h('div', null, h('h1', null, fmtDate(wd, true)), h('p', { class: 'dateline' }, day.mark ? [markChip(day.mark), day.mark.note ? ' ' + day.mark.note : null] : (wd !== todayStr() ? (phaseOf(day) === 'running' ? 'Continuing a block locked before midnight' : 'A block locked on this day is still open. Close it to move on to today.') : (targetOf(wd) ? fmtDur(targetOf(wd)) + ' planned, in order.' : 'Nothing planned today.')))),
       h('dl', { class: 'stats' }, stat('Studied today', fmtDur(studiedMin(day)) + ' of ' + fmtDur(targetOf(wd))), stat('Blocks closed', doneCount(day) + ' of ' + plan.filter(isStudy).length), stat('Streak', n + (n === 1 ? ' day' : ' days'))));
-    return [top, nowPanel(day, plan, wd, pd, prev), h('div', { class: 'cols' }, todayPanel(day, plan, wd), h('div', { style: 'display:flex;flex-direction:column;gap:22px;min-width:0' }, prevPanel(day, pd, prev, wd), upcomingPanel(wd)))];
+    return [top, missedNote(wd), nowPanel(day, plan, wd, pd, prev), h('div', { class: 'cols' }, todayPanel(day, plan, wd), h('div', { style: 'display:flex;flex-direction:column;gap:22px;min-width:0' }, prevPanel(day, pd, prev, wd), upcomingPanel(wd)))];
   }
 
   function nowPanel(day, plan, wd, pd, prev) {
@@ -525,6 +560,12 @@
     });
     return ul;
   }
+  function missedNote(wd) {
+    var days = [], i; for (i = 1; i <= 7; i++) { var ds = addDays(wd, -i); if (missedOf(ds, wd).length) days.push(ds); }
+    if (!days.length) return null;
+    return h('p', { class: 'alert' }, days.length === 1 ? 'Missed blocks on ' + fmtDate(days[0]) + '. ' : 'Missed blocks on ' + days.length + ' of the last 7 days, most recently ' + fmtDate(days[0]) + '. ',
+      'They are marked in the Calendar and the Log. If a day was a planned day off, mark it as Off day in the Calendar.');
+  }
   function todayPanel(day, plan, wd) {
     return h('section', { class: 'panel' }, h('div', { class: 'calhead' }, h('h2', null, 'Today’s blocks'), btn('Change today’s schedule', 'quiet small', function () { editDay(wd); }, !!day.active)),
       plan.length ? blockRows(day, plan, true) : h('p', { class: 'muted' }, 'Nothing planned.'));
@@ -564,21 +605,27 @@
     var strip = h('div', { class: 'strip', role: 'img', 'aria-label': 'Minutes studied on each of the last 14 days' });
     for (var i = 13; i >= 0; i--) {
       var ds = addDays(wd, -i), d = S.days[ds], m = d ? studiedMin(d) : 0, target = (d && d.target) || targetOf(ds) || 240, frac = Math.min(1, m / target);
-      add(strip, h('div', { class: 'day' + (i === 0 ? ' today' : ''), title: fmtDate(ds) + ': ' + fmtDur(m) + ' of ' + fmtDur(target) },
-        h('div', { class: 'col' }, h('i', { class: m <= 0 ? 'none' : (frac >= 1 ? 'full' : ''), style: 'height:' + Math.round(frac * 100) + '%' })),
+      var missN = missedOf(ds, wd).length;
+      add(strip, h('div', { class: 'day' + (i === 0 ? ' today' : ''), title: fmtDate(ds) + ': ' + fmtDur(m) + ' of ' + fmtDur(target) + (missN ? ', ' + missN + ' missed' : '') },
+        h('div', { class: 'col' }, h('i', { class: m <= 0 ? (missN ? 'miss' : 'none') : (frac >= 1 ? 'full' : ''), style: 'height:' + Math.round(frac * 100) + '%' })),
         h('span', { class: 'lab' }, parseDate(ds).toLocaleDateString(undefined, { weekday: 'narrow' }) + ' ' + parseDate(ds).getDate())));
     }
-    add(s, [strip, h('p', { class: 'legend' }, h('span', { style: '--k: var(--good)' }, 'Full day'), h('span', { style: '--k: var(--accent)' }, 'Part of the day'), h('span', { style: '--k: var(--line)' }, 'Nothing locked'))]);
+    add(s, [strip, h('p', { class: 'legend' }, h('span', { style: '--k: var(--good)' }, 'Full day'), h('span', { style: '--k: var(--accent)' }, 'Part of the day'), h('span', { style: '--k: var(--bad)' }, 'Missed'), h('span', { style: '--k: var(--line)' }, 'Nothing planned'))]);
     var list = h('section', { class: 'panel' }, h('h2', null, 'Daily log'));
-    var keys = Object.keys(S.days).filter(function (k) { return hasEntries(S.days[k]) || S.days[k].recall; }).sort().reverse();
+    var keys = Object.keys(S.days).filter(function (k) { return hasEntries(S.days[k]) || S.days[k].recall; }), inList = {}, j;
+    keys.forEach(function (k) { inList[k] = 1; });
+    for (j = 1; j <= 90; j++) { var md = addDays(wd, -j); if (!inList[md] && missedOf(md, wd).length) keys.push(md); } // days with nothing locked at all
+    keys.sort().reverse();
     if (!keys.length) add(list, h('p', { class: 'muted' }, 'No blocks closed yet. Each closed block and its note is listed here by day.'));
     (ui.showAll ? keys : keys.slice(0, 10)).forEach(function (k, idx) {
       var d = getDay(k), open = ui.open[k] != null ? ui.open[k] : idx === 0;
-      var broken = Object.keys(d.entries).filter(function (x) { return d.entries[x].status === 'broken'; }).length;
+      var broken = Object.keys(d.entries).filter(function (x) { return d.entries[x].status === 'broken'; }).length, miss = missedOf(k, wd);
       add(list, h('details', { class: 'dayrow', open: open, ontoggle: function (ev) { ui.open[k] = ev.target.open; } },
-        h('summary', null, h('span', { class: 'dname' }, fmtDate(k)), h('span', { class: 'dmins' }, fmtDur(studiedMin(d)) + ' of ' + fmtDur((S.days[k] && S.days[k].target) || 240)),
-          h('span', { class: 'pill done' }, doneCount(d) + ' closed'), broken ? h('span', { class: 'pill broken' }, broken + ' broken') : null, d.mark ? markChip(d.mark) : null),
-        h('div', { class: 'body' }, d.recall ? h('div', { class: 'entry' }, h('div', { class: 'head' }, h('span', { class: 'title' }, 'Recall of ' + (d.recall.about ? fmtDate(d.recall.about) : 'the day before'))), h('p', { class: 'text' }, d.recall.text)) : null, entryList(d, false))));
+        h('summary', null, h('span', { class: 'dname' }, fmtDate(k)), h('span', { class: 'dmins' }, fmtDur(studiedMin(d)) + ' of ' + fmtDur((S.days[k] && S.days[k].target) || targetOf(k) || 240)),
+          hasEntries(d) ? h('span', { class: 'pill done' }, doneCount(d) + ' closed') : null, broken ? h('span', { class: 'pill broken' }, broken + ' broken') : null,
+          miss.length ? h('span', { class: 'pill broken' }, missedLabel(k, miss)) : null, d.mark ? markChip(d.mark) : null),
+        h('div', { class: 'body' }, d.recall ? h('div', { class: 'entry' }, h('div', { class: 'head' }, h('span', { class: 'title' }, 'Recall of ' + (d.recall.about ? fmtDate(d.recall.about) : 'the day before'))), h('p', { class: 'text' }, d.recall.text)) : null, entryList(d, false),
+          miss.map(function (b) { return h('div', { class: 'entry' }, h('div', { class: 'head' }, chip(b.track), h('span', { class: 'title' }, b.title), h('span', { class: 'pill broken' }, 'Missed · ' + fmtDur(b.minutes))), h('p', { class: 'text empty' }, 'Not locked that day.')); }))));
     });
     if (keys.length > 10) add(list, h('div', { class: 'row' }, btn(ui.showAll ? 'Show the last 10 days only' : 'Show all ' + keys.length + ' days', 'quiet', function () { ui.showAll = !ui.showAll; render(true); })));
     return [s, list];
@@ -600,11 +647,12 @@
     for (var i = 0; i < 42; i++) {
       (function (cd) {
         var ds = dateStr(cd), raw = S.days[ds], d = getDay(ds), m = studiedMin(d), target = (raw && raw.target) || targetOf(ds) || 240, frac = Math.min(1, m / target);
-        var changed = d.plan && !hasEntries(d) && !d.active;
+        var changed = d.plan && !hasEntries(d) && !d.active, miss = missedOf(ds, wd);
         add(grid, h('button', { class: 'cell' + (cd.getMonth() !== mo ? ' out' : '') + (ds === wd ? ' today' : ''), type: 'button', 'aria-pressed': ds === ui.calSel ? 'true' : 'false',
-          'aria-label': fmtDate(ds, true) + (d.mark ? ', ' + MARKS[d.mark.type] : '') + (m ? ', ' + fmtDur(m) + ' studied' : ''), onclick: function () { selectDay(ds); render(true); } },
+          'aria-label': fmtDate(ds, true) + (d.mark ? ', ' + MARKS[d.mark.type] : '') + (m ? ', ' + fmtDur(m) + ' studied' : '') + (miss.length ? ', ' + miss.length + (miss.length === 1 ? ' block missed' : ' blocks missed') : ''), onclick: function () { selectDay(ds); render(true); } },
           h('span', { class: 'num' }, cd.getDate()),
           d.mark ? h('span', { class: 'mk m-' + d.mark.type }, MARKS[d.mark.type] || 'Marked') : null,
+          miss.length ? h('span', { class: 'mk m-missed' }, missedLabel(ds, miss)) : null,
           changed ? h('span', { class: 'chg' }, 'Schedule changed') : null,
           m > 0 ? h('span', { class: 'fill' }, h('i', { class: frac >= 1 ? 'full' : '', style: 'width:' + Math.round(frac * 100) + '%' })) : null));
       })(new Date(start.getFullYear(), start.getMonth(), start.getDate() + i));
@@ -616,7 +664,8 @@
     return h('div', { class: 'cols' }, cal, dayPanel(ui.calSel, wd));
   }
   function dayPanel(date, wd) {
-    var d = getDay(date), plan = planOf(date), past = date < wd, p = h('section', { class: 'panel' }, h('h2', null, fmtDate(date, true)));
+    var d = getDay(date), plan = planOf(date), past = date < wd, miss = missedOf(date, wd), p = h('section', { class: 'panel' }, h('h2', null, fmtDate(date, true)));
+    var missId = {}; miss.forEach(function (b) { missId[b.id] = 1; });
     // Mark
     var sel = h('select', { id: 'mark-type', 'aria-label': 'Mark this day as', value: ui.mark.type, onchange: function (ev) { ui.mark.type = ev.target.value; } },
       h('option', { value: '' }, 'No mark'), Object.keys(MARKS).map(function (k) { return h('option', { value: k }, MARKS[k]); }));
@@ -635,7 +684,8 @@
     } else {
       var custom = !!d.plan && !hasEntries(d) && !d.active;
       add(p, [h('div', { class: 'calhead' }, h('h2', null, 'Schedule for this day'), custom ? h('span', { class: 'pill open' }, 'Changed for this day') : null),
-        plan.length ? h('ul', { class: 'plain' }, plan.map(function (b) { return h('li', null, h('span', null, b.title, b.kind === 'study' ? [' ', chip(b.track)] : null), h('span', { class: 'mins' }, fmtDur(b.minutes))); })) : h('p', { class: 'muted' }, 'Nothing planned.'),
+        plan.length ? h('ul', { class: 'plain' }, plan.map(function (b) { return h('li', null, h('span', null, b.title, b.kind === 'study' ? [' ', chip(b.track)] : null), h('span', { class: 'mins' }, missId[b.id] ? [h('span', { class: 'pill broken' }, 'Missed'), ' '] : (past && d.entries[b.id] && b.kind === 'study' ? [h('span', { class: 'pill ' + (d.entries[b.id].status === 'done' ? 'done' : 'broken') }, d.entries[b.id].status === 'done' ? 'Closed' : 'Broken'), ' '] : null), fmtDur(b.minutes))); })) : h('p', { class: 'muted' }, 'Nothing planned.'),
+        miss.length ? h('p', { class: 'hint' }, 'Missed blocks break your streak. If this was a planned day off, choose Off day above and save the mark.') : null,
         h('p', { class: 'hint' }, fmtDur(plan.filter(isStudy).reduce(function (a, b) { return a + b.minutes; }, 0)) + ' of study' + (past ? '' : ', ' + DOW[parseDate(date).getDay()] + ' schedule' + (custom ? ' with changes' : ''))),
         past ? null : h('div', { class: 'row' }, btn('Change this day’s schedule', 'quiet small', function () { editDay(date); }, !!d.active),
           custom ? btn('Use the weekly schedule again', 'quiet small', function () { mutateDay(date, function (x) { x.plan = null; }); }) : null)]);
@@ -691,8 +741,8 @@
     var dirty = function () { ui.weekDirty = true; var sv = $('save-week'), ds = $('discard-week'); if (sv) sv.disabled = false; if (ds) ds.disabled = false; };
     var order = [1, 2, 3, 4, 5, 6, 0], dow = ui.dow, wd = workDate();
     var save = function () {
-      var next = cleanSchedule({ subjects: ui.subs, week: ui.week }); S.schedule = next; S.fresh = false; ui.week = clone(next.week); ui.subs = clone(next.subjects); ui.weekDirty = false; ui.importMsg = null;
-      queue(function () { return store().saveSchedule(next); }); render(true);
+      var next = cleanSchedule({ subjects: ui.subs, week: ui.week, since: sinceDate() }); S.schedule = next; S.fresh = false; ui.week = clone(next.week); ui.subs = clone(next.subjects); ui.weekDirty = false; ui.importMsg = null;
+      saveSettings(); render(true);
     };
     var file = h('input', { type: 'file', id: 'import-file', accept: '.json,application/json', hidden: true, onchange: function (ev) {
       var f = ev.target.files && ev.target.files[0]; if (!f) return;
@@ -765,8 +815,9 @@
     return { schedule: cleanSchedule({ subjects: subs, week: week }) };
   }
   function applySchedule(next, msg) {
+    next.since = sinceDate();
     S.schedule = next; S.fresh = false; ui.week = null; ui.subs = null; ui.weekDirty = false;
-    queue(function () { return store().saveSchedule(next); });
+    saveSettings();
     go('schedule'); ui.importMsg = msg; render(true);
   }
   function setupView() {
@@ -815,32 +866,136 @@
   function safeName(n) { return n.normalize('NFKD').replace(/[^A-Za-z0-9._() -]/g, '_').replace(/^\.+/, '').slice(0, 120) || 'file'; }
   function loadFiles() {
     if (S.mode !== 'cloud') return;
-    Cloud.listFiles().then(function (f) { S.files = f; S.fileError = null; }, function (e) { S.fileError = (e && e.message) || 'Could not list files'; }).then(function () { render(true); });
+    var folder = ui.lib.folder;
+    Cloud.listFiles(folder).then(function (f) { if (ui.lib.folder !== folder) return; S.files = f; S.fileError = null; }, function (e) { if (ui.lib.folder !== folder) return; S.files = []; S.fileError = (e && e.message) || 'Could not list files'; })
+      .then(function () { render(true); });
+  }
+  function folderOf(id) { return S.library.folders.filter(function (f) { return f.id === id; })[0] || null; }
+  function childFolders(id) { return S.library.folders.filter(function (f) { return (f.parent || null) === (id || null); }).sort(function (a, b) { return a.name.localeCompare(b.name, undefined, { numeric: true }); }); }
+  function folderPath(id) { var out = [], f = folderOf(id), n = 0; while (f && n++ < 10) { out.unshift(f); f = folderOf(f.parent); } return out; }
+  function linksIn(id) { return S.library.links.filter(function (l) { return (l.folder || null) === (id || null); }); }
+  function openFolder(id) { ui.lib = { folder: id || null, form: null, a: '', b: '', msg: null, err: null }; ui.confirmDel = null; S.files = null; S.fileError = null; loadFiles(); render(true); }
+  function addFolder(name, parent) { var f = { id: newId(), name: name.trim().slice(0, 60), parent: parent || null }; S.library.folders.push(f); return f; }
+  // A links file is a tree: { folders: [{ name, links: [{ title, url }], folders: [...] }], links: [...] }. Importing adds to what is there.
+  function importLinks(node, parent, depth, count) {
+    (Array.isArray(node.links) ? node.links : []).forEach(function (l) {
+      var url = String((l && l.url) || ''); if (!/^https?:\/\/\S+$/.test(url) || S.library.links.length >= 2000) return;
+      if (linksIn(parent).some(function (x) { return x.url === url; })) return;
+      S.library.links.push({ id: newId(), folder: parent || null, title: String(l.title || '').trim().slice(0, 140) || url.slice(0, 140), url: url.slice(0, 2000) }); count.links++;
+    });
+    if (depth >= MAX_DEPTH) return;
+    (Array.isArray(node.folders) ? node.folders : []).forEach(function (f) {
+      var name = String((f && f.name) || '').trim().slice(0, 60); if (!name) return;
+      var hit = childFolders(parent).filter(function (x) { return x.name.toLowerCase() === name.toLowerCase(); })[0];
+      if (!hit) { if (S.library.folders.length >= 300) return; hit = addFolder(name, parent); count.folders++; }
+      importLinks(f, hit.id, depth + 1, count);
+    });
   }
   function resourcesView() {
-    if (S.mode !== 'cloud') return h('section', { class: 'panel' }, h('h2', null, 'Resources'), h('p', { class: 'muted' }, 'File storage works once the site is connected to Supabase. It is not available in the local preview.'));
-    var input = h('input', { type: 'file', id: 'upload', multiple: true, hidden: true, onchange: async function (ev) {
+    var L = ui.lib, cur = L.folder && folderOf(L.folder) ? L.folder : null, path = folderPath(cur), depth = path.length, cloud = S.mode === 'cloud';
+    var subs = childFolders(cur), links = linksIn(cur);
+    var form = function (kind) { ui.lib.form = kind; ui.lib.err = null; ui.lib.msg = null; ui.lib.a = kind === 'rename' ? folderOf(cur).name : ''; ui.lib.b = ''; render(true); var el = $('lib-a'); if (el) el.focus(); };
+    var closeForm = function () { ui.lib.form = null; ui.lib.err = null; ui.lib.a = ''; ui.lib.b = ''; };
+    var submit = function (ev) {
+      ev.preventDefault();
+      var a = L.a.trim(), b = L.b.trim();
+      if (L.form === 'folder' || L.form === 'rename') {
+        if (!a) { L.err = 'Type a name.'; render(true); return; }
+        var clash = childFolders(L.form === 'rename' ? folderOf(cur).parent : cur).some(function (x) { return x.name.toLowerCase() === a.toLowerCase() && x.id !== (L.form === 'rename' ? cur : ''); });
+        if (clash) { L.err = 'There is already one with that name here.'; render(true); return; }
+        if (L.form === 'rename') folderOf(cur).name = a.slice(0, 60); else addFolder(a, cur);
+      } else if (L.form === 'link') {
+        if (b && !/^https?:\/\//i.test(b)) b = 'https://' + b;
+        if (!/^https?:\/\/\S+\.\S+$/.test(b)) { L.err = 'Paste a full web address, for example https://example.com/page'; render(true); return; }
+        var host = b; try { host = new URL(b).hostname.replace(/^www\./, ''); } catch (e) {}
+        S.library.links.push({ id: newId(), folder: cur, title: (a || host).slice(0, 140), url: b.slice(0, 2000) });
+      }
+      closeForm(); saveSettings(); render(true);
+    };
+    var upload = h('input', { type: 'file', id: 'upload', multiple: true, hidden: true, onchange: async function (ev) {
       var list = Array.prototype.slice.call(ev.target.files || []); if (!list.length) return;
       var big = list.filter(function (f) { return f.size > MAX_FILE; });
       S.fileError = big.length ? 'Too large (over 50 MB), not uploaded: ' + big.map(function (f) { return f.name; }).join(', ') : null;
       S.fileBusy = true; render(true);
-      for (var i = 0; i < list.length; i++) { if (list[i].size > MAX_FILE) continue; try { await Cloud.upload(list[i], safeName(list[i].name)); } catch (e) { S.fileError = 'Could not upload ' + list[i].name + ': ' + ((e && e.message) || 'error'); } }
+      for (var i = 0; i < list.length; i++) { if (list[i].size > MAX_FILE) continue; try { await Cloud.upload(list[i], safeName(list[i].name), cur); } catch (e) { S.fileError = 'Could not upload ' + list[i].name + ': ' + ((e && e.message) || 'error'); } }
       S.fileBusy = false; loadFiles();
     } });
-    var p = h('section', { class: 'panel' }, h('div', { class: 'calhead' }, h('h2', null, 'Resources'), btn(S.fileBusy ? 'Uploading…' : 'Upload files…', '', function () { input.click(); }, S.fileBusy)), input,
-      h('p', { class: 'hint' }, 'Private to your account. Up to 50 MB per file. A file with the same name replaces the old one.'),
+    var linkFile = h('input', { type: 'file', id: 'links-file', accept: '.json,application/json', hidden: true, onchange: function (ev) {
+      var fl = ev.target.files && ev.target.files[0]; if (!fl) return;
+      fl.text().then(function (t) {
+        var doc = null; try { doc = JSON.parse(t); } catch (e) {}
+        if (!doc || typeof doc !== 'object' || (!Array.isArray(doc.folders) && !Array.isArray(doc.links))) { ui.lib.err = 'That file is not a Study Lock links file. Nothing was changed.'; ui.lib.msg = null; render(true); return; }
+        var count = { links: 0, folders: 0 }; importLinks(doc, cur, depth, count);
+        ui.lib.err = null; ui.lib.msg = 'Imported ' + count.links + ' links and ' + count.folders + ' new folders. Links already here were skipped.';
+        if (count.links || count.folders) saveSettings(); render(true);
+      });
+    } });
+
+    // left: the notebook tree
+    var tree = h('ul', { class: 'tree' }, h('li', null, h('button', { class: 'treebtn', type: 'button', 'aria-current': cur === null ? 'true' : null, onclick: function () { openFolder(null); } }, 'All resources')));
+    (function walk(parent, d) {
+      childFolders(parent).forEach(function (f) {
+        add(tree, h('li', null, h('button', { class: 'treebtn', type: 'button', style: 'padding-left:' + (8 + d * 16) + 'px', 'aria-current': cur === f.id ? 'true' : null, onclick: function () { openFolder(f.id); } }, h('span', { class: 'fold' }), f.name)));
+        if (d < MAX_DEPTH) walk(f.id, d + 1);
+      });
+    })(null, 1);
+    var left = h('section', { class: 'panel' }, h('h2', null, 'Notebooks'), tree,
+      S.library.folders.length ? null : h('p', { class: 'hint' }, 'A notebook holds sections; a section holds files and links. For example: Smart Interviews notes, then Lecture 1, then the PDF.'));
+
+    // right: the open notebook or section
+    var kind = depth === 0 ? 'notebook' : 'section';
+    var crumbs = h('div', { class: 'crumbs' }, h('button', { class: 'linkbtn', type: 'button', onclick: function () { openFolder(null); } }, 'All resources'),
+      path.map(function (f) { return [h('span', { 'aria-hidden': 'true' }, '›'), h('button', { class: 'linkbtn', type: 'button', onclick: function () { openFolder(f.id); } }, f.name)]; }));
+    var empty = !subs.length && !links.length && (!cloud || (S.files && !S.files.length));
+    var right = h('section', { class: 'panel' }, crumbs, h('h2', null, cur ? folderOf(cur).name : 'All resources'),
+      h('div', { class: 'row' },
+        depth < MAX_DEPTH ? btn('New ' + kind, '', function () { form('folder'); }) : null,
+        cloud ? btn(S.fileBusy ? 'Uploading…' : 'Upload files…', 'quiet', function () { upload.click(); }, S.fileBusy) : null,
+        btn('Add link', 'quiet', function () { form('link'); }),
+        btn('Import links…', 'quiet', function () { linkFile.click(); }),
+        cur ? btn('Rename', 'quiet', function () { form('rename'); }) : null,
+        cur ? (ui.confirmDel === 'folder:' + cur
+          ? [btn('Delete this ' + (depth === 1 ? 'notebook' : 'section'), 'danger', function () { var parent = folderOf(cur).parent; S.library.folders = S.library.folders.filter(function (f) { return f.id !== cur; }); saveSettings(); openFolder(parent); }), btn('Keep', 'quiet', function () { ui.confirmDel = null; render(true); })]
+          : btn('Delete', 'quiet', function () { ui.confirmDel = 'folder:' + cur; render(true); }, !empty)) : null, upload, linkFile),
+      cur && !empty ? h('p', { class: 'hint' }, 'To delete this ' + (depth === 1 ? 'notebook' : 'section') + ', empty it first.') : null,
+      L.form ? h('form', { class: 'libform', novalidate: true, onsubmit: submit },
+        L.form === 'link'
+          ? [h('div', { class: 'field grow' }, h('label', { for: 'lib-b' }, 'Web address'), h('input', { type: 'text', id: 'lib-b', inputmode: 'url', autocapitalize: 'none', spellcheck: 'false', placeholder: 'https://', value: L.b, oninput: function (ev) { L.b = ev.target.value; } })),
+             h('div', { class: 'field grow' }, h('label', { for: 'lib-a' }, 'Name (optional)'), h('input', { type: 'text', id: 'lib-a', maxlength: '140', value: L.a, oninput: function (ev) { L.a = ev.target.value; } }))]
+          : h('div', { class: 'field grow' }, h('label', { for: 'lib-a' }, L.form === 'rename' ? 'New name' : 'Name of the new ' + kind), h('input', { type: 'text', id: 'lib-a', maxlength: '60', placeholder: depth === 0 ? 'For example: Smart Interviews notes' : 'For example: Lecture 1 - Arrays', value: L.a, oninput: function (ev) { L.a = ev.target.value; } })),
+        h('div', { class: 'row' }, h('button', { class: 'btn', type: 'submit' }, L.form === 'link' ? 'Save link' : L.form === 'rename' ? 'Rename' : 'Create'), btn('Cancel', 'quiet', function () { closeForm(); render(true); }))) : null,
+      L.err ? h('p', { class: 'alert', role: 'alert' }, L.err) : null, L.msg ? h('p', { class: 'note', role: 'status' }, L.msg) : null,
       S.fileError ? h('p', { class: 'alert' }, S.fileError) : null);
-    if (!S.files) add(p, h('p', { class: 'muted' }, 'Loading…'));
-    else if (!S.files.length) add(p, h('p', { class: 'muted' }, 'No files yet. Upload notes, PDFs or anything else you study from.'));
-    else add(p, h('ul', { class: 'files' }, S.files.map(function (f) {
+
+    if (subs.length) add(right, [h('h3', { class: 'sub3' }, depth === 0 ? 'Notebooks' : 'Sections'), h('ul', { class: 'files' }, subs.map(function (f) {
+      var n = linksIn(f.id).length, c = childFolders(f.id).length;
+      return h('li', null, h('button', { class: 'linkbtn fname', type: 'button', onclick: function () { openFolder(f.id); } }, h('span', { class: 'fold' }), f.name),
+        h('span', { class: 'fmeta' }, [c ? c + (c === 1 ? ' section' : ' sections') : null, n ? n + (n === 1 ? ' link' : ' links') : null].filter(Boolean).join(', ')));
+    }))]);
+
+    add(right, h('h3', { class: 'sub3' }, 'Files'));
+    if (!cloud) add(right, h('p', { class: 'muted' }, 'File upload is not available in the local preview.'));
+    else if (!S.files) add(right, h('p', { class: 'muted' }, 'Loading…'));
+    else if (!S.files.length) add(right, h('p', { class: 'muted' }, 'No files here yet. Upload PDFs, notes or anything else you study from. Up to 50 MB per file.'));
+    else add(right, h('ul', { class: 'files' }, S.files.map(function (f) {
       return h('li', null, h('span', null, h('span', { class: 'fname' }, f.name), ' ', h('span', { class: 'fmeta' }, fmtSize(f.size))),
         h('span', { class: 'row' }, btn('Open', 'quiet small', function () {
           var w = window.open('about:blank', '_blank');
-          Cloud.fileUrl(f.name).then(function (u) { if (w) w.location = u; else location.href = u; }, function (e) { if (w) w.close(); S.fileError = 'Could not open ' + f.name + ': ' + ((e && e.message) || 'error'); render(true); });
-        }), ui.confirmDel === f.name ? [btn('Delete permanently', 'danger small', function () { ui.confirmDel = null; Cloud.removeFile(f.name).then(loadFiles, function (e) { S.fileError = (e && e.message) || 'Could not delete'; render(true); }); }), btn('Keep', 'quiet small', function () { ui.confirmDel = null; render(true); })]
-          : btn('Delete', 'quiet small', function () { ui.confirmDel = f.name; render(true); })));
+          Cloud.fileUrl(f.name, cur).then(function (u) { if (w) w.location = u; else location.href = u; }, function (e) { if (w) w.close(); S.fileError = 'Could not open ' + f.name + ': ' + ((e && e.message) || 'error'); render(true); });
+        }), ui.confirmDel === 'file:' + f.name ? [btn('Delete permanently', 'danger small', function () { ui.confirmDel = null; Cloud.removeFile(f.name, cur).then(loadFiles, function (e) { S.fileError = (e && e.message) || 'Could not delete'; render(true); }); }), btn('Keep', 'quiet small', function () { ui.confirmDel = null; render(true); })]
+          : btn('Delete', 'quiet small', function () { ui.confirmDel = 'file:' + f.name; render(true); })));
     })));
-    return p;
+
+    add(right, h('h3', { class: 'sub3' }, 'Links'));
+    if (!links.length) add(right, h('p', { class: 'muted' }, 'No links here yet. Save the websites you study from so they are one tap away.'));
+    else add(right, h('ul', { class: 'files' }, links.map(function (l) {
+      var host = ''; try { host = new URL(l.url).hostname.replace(/^www\./, ''); } catch (e) {}
+      return h('li', null, h('span', null, h('a', { class: 'fname', href: l.url, target: '_blank', rel: 'noopener noreferrer' }, l.title), ' ', h('span', { class: 'fmeta' }, host)),
+        h('span', { class: 'row' }, ui.confirmDel === 'link:' + l.id ? [btn('Remove link', 'danger small', function () { ui.confirmDel = null; S.library.links = S.library.links.filter(function (x) { return x.id !== l.id; }); saveSettings(); render(true); }), btn('Keep', 'quiet small', function () { ui.confirmDel = null; render(true); })]
+          : btn('Remove', 'quiet small', function () { ui.confirmDel = 'link:' + l.id; render(true); })));
+    })));
+    return [h('div', { class: 'top' }, h('div', null, h('h1', null, 'Resources'), h('p', { class: 'dateline' }, 'Private to your account. Organise notes into notebooks and sections, and keep your study links with them.'))),
+      h('div', { class: 'cols lib' }, left, right)];
   }
 
   // ---------- Timer tick ----------

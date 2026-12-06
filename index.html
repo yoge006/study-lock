@@ -118,6 +118,7 @@ textarea { width: 100%; min-height: 96px; resize: vertical; }
 .chip { display: inline-flex; align-items: center; gap: 6px; font-size: 0.78rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); }
 .chip::before { content: ""; width: 9px; height: 9px; border-radius: 2px; background: var(--tc, var(--muted)); }
 .c-1 { --tc: var(--t-dsa); } .c-2 { --tc: var(--t-infra); } .c-3 { --tc: var(--t-design); } .c-4 { --tc: var(--t-ops); } .c-5 { --tc: var(--t-review); } .c-6 { --tc: var(--t-extra); }
+.m-missed { --tc: var(--bad); } .cell .mk.m-missed { color: var(--bad); }
 .m-off { --tc: var(--t-review); } .m-interview { --tc: var(--t-infra); } .m-exam { --tc: var(--t-ops); } .m-class { --tc: var(--t-design); } .m-deadline { --tc: var(--bad); } .m-other { --tc: var(--accent); }
 
 .pill { display: inline-block; font-size: 0.78rem; font-weight: 600; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
@@ -143,6 +144,7 @@ textarea { width: 100%; min-height: 96px; resize: vertical; }
 .strip .col i { display: block; width: 100%; min-height: 2px; background: var(--accent); border-radius: 3px 3px 0 0; }
 .strip .col i.full { background: var(--good); }
 .strip .col i.none { background: var(--line); }
+.strip .col i.miss { background: var(--bad); min-height: 4px; }
 .strip .lab { font-size: 0.72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .strip .day.today .lab { color: var(--ink); font-weight: 600; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 0.82rem; color: var(--muted); }
@@ -213,6 +215,19 @@ details.dayrow .body { padding: 12px 0 2px 2ch; display: flex; flex-direction: c
 .files .fname { font-weight: 600; overflow-wrap: anywhere; }
 .files .fmeta { font-family: var(--font-mono); font-size: 0.82rem; color: var(--muted); }
 
+.cols.lib { grid-template-columns: minmax(0, 260px) minmax(0, 1fr); }
+@media (max-width: 800px) { .cols.lib { grid-template-columns: minmax(0, 1fr); } }
+.tree { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.treebtn { font: inherit; text-align: left; width: 100%; color: var(--ink); background: transparent; border: 0; border-radius: 6px; padding: 7px 8px; cursor: pointer; display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.treebtn:hover { background: var(--bg); }
+.treebtn[aria-current="true"] { background: var(--bg); font-weight: 600; box-shadow: inset 3px 0 0 var(--accent); }
+.fold { flex: none; display: inline-block; width: 15px; height: 11px; border-radius: 2px; background: var(--t-ops); box-shadow: -4px -3px 0 -1px var(--t-ops); margin: 3px 6px 0 4px; vertical-align: baseline; }
+.crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-size: 0.88rem; color: var(--muted); }
+.sub3 { font-family: var(--font-body); font-size: 0.78rem; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); line-height: 1.5; margin-top: 6px; }
+.libform { display: flex; flex-wrap: wrap; gap: 10px 12px; align-items: flex-end; border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+.libform .grow { flex: 1 1 220px; }
+.libform input { width: 100%; }
+.files .linkbtn.fname { text-decoration: none; color: var(--ink); text-align: left; }
 .alert { border: 1px solid var(--bad); color: var(--bad); border-radius: 8px; padding: 10px 14px; background: var(--surface); }
 .note { border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; background: var(--surface); color: var(--muted); }
 .foot { color: var(--muted); font-size: 0.88rem; display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: center; justify-content: space-between; }
@@ -244,6 +259,7 @@ details.dayrow .body { padding: 12px 0 2px 2ch; display: flex; flex-direction: c
   body { -webkit-tap-highlight-color: transparent; }
   .btn, .daytab, .bar .out, select, input[type="text"], input[type="number"], input[type="search"], input[type="email"], input[type="password"] { min-height: 44px; }
   .linkbtn { padding: 10px 0; }
+  .treebtn { min-height: 44px; }
   .btn.small { min-height: 40px; padding: 8px 12px; }
   textarea, .efields textarea, input[type="text"], input[type="number"], input[type="search"], input[type="email"], input[type="password"], select { font-size: 16px; }
   details.dayrow summary, .foot label, .check { min-height: 44px; }
