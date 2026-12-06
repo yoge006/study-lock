@@ -25,7 +25,7 @@
   --accent: #2a45d4; --accent-ink: #ffffff;
   --lock-bg: #131a3c; --lock-ink: #eef1ff; --lock-muted: #a9b3dc; --lock-line: #2c3668;
   --good: #1b7a5a; --warn: #a85a08; --bad: #b3322c;
-  --t-dsa: #2a45d4; --t-infra: #7a3fd1; --t-design: #0d7c88; --t-ops: #94580f; --t-review: #56607c;
+  --t-dsa: #2a45d4; --t-infra: #7a3fd1; --t-design: #0d7c88; --t-ops: #94580f; --t-review: #56607c; --t-extra: #b02a6b;
   --font-display: "Archivo", "Helvetica Neue", Arial, sans-serif;
   --font-body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
@@ -36,7 +36,7 @@
     --accent: #8fa1ff; --accent-ink: #0d1020;
     --lock-bg: #1b2350; --lock-ink: #f0f2ff; --lock-muted: #aeb8e2; --lock-line: #37427e;
     --good: #58c79f; --warn: #e3a257; --bad: #f0837c;
-    --t-dsa: #8fa1ff; --t-infra: #b892f5; --t-design: #56c4cf; --t-ops: #dba55a; --t-review: #a3acc8; }
+    --t-dsa: #8fa1ff; --t-infra: #b892f5; --t-design: #56c4cf; --t-ops: #dba55a; --t-review: #a3acc8; --t-extra: #f08fbf; }
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; min-height: 100%; }
@@ -117,7 +117,7 @@ textarea { width: 100%; min-height: 96px; resize: vertical; }
 
 .chip { display: inline-flex; align-items: center; gap: 6px; font-size: 0.78rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); }
 .chip::before { content: ""; width: 9px; height: 9px; border-radius: 2px; background: var(--tc, var(--muted)); }
-.t-dsa { --tc: var(--t-dsa); } .t-infra { --tc: var(--t-infra); } .t-design { --tc: var(--t-design); } .t-ops { --tc: var(--t-ops); } .t-review { --tc: var(--t-review); }
+.c-1 { --tc: var(--t-dsa); } .c-2 { --tc: var(--t-infra); } .c-3 { --tc: var(--t-design); } .c-4 { --tc: var(--t-ops); } .c-5 { --tc: var(--t-review); } .c-6 { --tc: var(--t-extra); }
 .m-off { --tc: var(--t-review); } .m-interview { --tc: var(--t-infra); } .m-exam { --tc: var(--t-ops); } .m-class { --tc: var(--t-design); } .m-deadline { --tc: var(--bad); } .m-other { --tc: var(--accent); }
 
 .pill { display: inline-block; font-size: 0.78rem; font-weight: 600; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
@@ -195,6 +195,15 @@ details.dayrow .body { padding: 12px 0 2px 2ch; display: flex; flex-direction: c
 .eline .w-full { flex: 1 1 100%; }
 .efields textarea { min-height: 58px; font-size: 0.92rem; }
 .hint { font-size: 0.82rem; color: var(--muted); }
+.subjects { display: flex; flex-direction: column; gap: 8px; }
+.srow { display: flex; gap: 8px; align-items: center; }
+.srow .grow { flex: 1 1 0; min-width: 0; }
+.swatch { flex: none; width: 30px; height: 30px; border-radius: 6px; border: 1px solid var(--line); background: var(--tc, var(--muted)); cursor: pointer; padding: 0; }
+.setup { gap: 22px; max-width: 680px; }
+.setup .field { gap: 8px; }
+.setup .formrow .field { flex: 1 1 150px; }
+.setup select { width: 100%; }
+.check { font-weight: 400; display: inline-flex; align-items: center; gap: 8px; }
 @media (max-width: 520px) { .erow { grid-template-columns: minmax(0, 1fr); } .emove { flex-direction: row; } }
 
 /* Resources */
@@ -237,7 +246,8 @@ details.dayrow .body { padding: 12px 0 2px 2ch; display: flex; flex-direction: c
   .linkbtn { padding: 10px 0; }
   .btn.small { min-height: 40px; padding: 8px 12px; }
   textarea, .efields textarea, input[type="text"], input[type="number"], input[type="search"], input[type="email"], input[type="password"], select { font-size: 16px; }
-  details.dayrow summary, .foot label { min-height: 44px; }
+  details.dayrow summary, .foot label, .check { min-height: 44px; }
+  .swatch { width: 44px; height: 44px; }
   .links a { padding: 8px 0; }
 }
 /* While the on-screen keyboard is up, the bottom bar steps aside. */
