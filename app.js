@@ -155,12 +155,15 @@
       for (d = 0; d < 7; d++) if (TIME_RE.test(String(raw.starts[d]))) { st[d] = String(raw.starts[d]); any = true; }
       if (any) out.starts = st;
     }
+    if (raw.auto && typeof raw.auto === 'object') { // auto-plan: on or off, and the last date it has settled
+      out.auto = { on: !!raw.auto.on }; if (typeof raw.auto.until === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.auto.until)) out.auto.until = raw.auto.until;
+    }
     return out;
   }
 
   // ---------- State ----------
   var S = { screen: 'loading', user: null, mode: null, schedule: null, days: {}, library: { folders: [], links: [], notes: [] }, fresh: false, saveError: null, authError: null, files: null, fileError: null, fileBusy: false };
-  var ui = { view: 'today', breaking: false, showAll: false, open: {}, calMonth: null, calSel: null, mark: null, dayEdit: null, week: null, subs: null, starts: null, setup: null, weekDirty: false, startEdit: false, startNew: null, note: null, dow: new Date().getDay(), confirmDel: null, importMsg: null, lib: { folder: null, form: null, a: '', b: '', msg: null, err: null } };
+  var ui = { view: 'today', breaking: false, showAll: false, open: {}, calMonth: null, calSel: null, mark: null, dayEdit: null, week: null, subs: null, starts: null, setup: null, weekDirty: false, startEdit: false, startNew: null, note: null, autoSkip: {}, autoReplan: false, autoMsg: null, dow: new Date().getDay(), confirmDel: null, importMsg: null, lib: { folder: null, form: null, a: '', b: '', msg: null, err: null } };
   var drafts = { note: '', reason: '', recall: '' };
   var sb = null, writeChain = Promise.resolve(), pending = 0, audio = null, chimeAt = 0, lastSig = '', lastPhase = '', lastWd = '', lastToday = '', lastTimes = '', shownErr = null, notesDirty = false, noteTimer = null;
 
@@ -168,7 +171,7 @@
   function hasEntries(d) { return !!(d && d.entries && Object.keys(d.entries).length); }
   function tmpl(date) { var w = S.schedule && S.schedule.week; return (w && w[parseDate(date).getDay()]) || []; }
   function planOf(date) { var d = S.days[date]; return (d && d.plan) || tmpl(date); }
-  function getDay(date) { var d = S.days[date] || {}; return { plan: d.plan || null, entries: d.entries || {}, active: d.active || null, recall: d.recall || null, mark: d.mark || null, start: d.start || null }; }
+  function getDay(date) { var d = S.days[date] || {}; return { plan: d.plan || null, entries: d.entries || {}, active: d.active || null, recall: d.recall || null, mark: d.mark || null, start: d.start || null, auto: d.auto || null }; }
   function targetOf(date) { return planOf(date).filter(isStudy).reduce(function (a, b) { return a + b.minutes; }, 0); }
   function studiedMin(d) { var m = 0, k; for (k in (d.entries || {})) { var e = d.entries[k]; if (e.kind !== 'study') continue; m += e.status === 'done' ? e.minutes : (e.spentMin || 0); } return m; }
   function doneCount(d) { var n = 0, k; for (k in (d.entries || {})) if (d.entries[k].kind === 'study' && d.entries[k].status === 'done') n++; return n; }
@@ -314,8 +317,9 @@
   }
   function mutateDay(date, fn) {
     var d = clone(getDay(date)); fn(d);
+    if (!d.plan) d.auto = null; // the auto-plan flag only lives on a day that still has its one-day plan
     if (!d.plan && (hasEntries(d) || d.active)) d.plan = clone(tmpl(date)); // freeze the plan once the day has started
-    var out = {}; ['plan', 'active', 'recall', 'mark', 'start'].forEach(function (k) { if (d[k]) out[k] = d[k]; });
+    var out = {}; ['plan', 'active', 'recall', 'mark', 'start', 'auto'].forEach(function (k) { if (d[k]) out[k] = d[k]; });
     if (hasEntries(d)) out.entries = d.entries;
     out.target = (d.plan || tmpl(date)).filter(isStudy).reduce(function (a, b) { return a + b.minutes; }, 0);
     S.days[date] = out; setUnsaved(date, out);
@@ -408,7 +412,7 @@
   }
 
   // ---------- Render ----------
-  function go(view) { flushNotes(); ui.view = view; ui.setup = null; try { history.replaceState(null, '', '#' + view); } catch (e) {} if (view === 'resources') loadFiles(); render(true); window.scrollTo(0, 0); }
+  function go(view) { flushNotes(); ui.view = view; ui.setup = null; ui.autoMsg = null; ui.autoReplan = false; try { history.replaceState(null, '', '#' + view); } catch (e) {} if (view === 'resources') loadFiles(); render(true); window.scrollTo(0, 0); }
 
   function render(force) {
     var wd = S.screen === 'app' ? workDate() : '', phase = S.screen === 'app' ? phaseOf(getDay(wd)) : '';
@@ -568,7 +572,7 @@
     var top = h('div', { class: 'top' },
       h('div', null, h('h1', null, fmtDate(wd, true)), h('p', { class: 'dateline' }, day.mark ? [markChip(day.mark), day.mark.note ? ' ' + day.mark.note : null] : (wd !== todayStr() ? (phaseOf(day) === 'running' ? 'Continuing a block locked before midnight' : 'A block locked on this day is still open. Close it to move on to today.') : (targetOf(wd) ? fmtDur(targetOf(wd)) + ' planned, in order.' : 'Nothing planned today.')))),
       h('dl', { class: 'stats' }, stat('Studied today', fmtDur(studiedMin(day)) + ' of ' + fmtDur(targetOf(wd))), stat('Blocks closed', doneCount(day) + ' of ' + plan.filter(isStudy).length), stat('Streak', n + (n === 1 ? ' day' : ' days'))));
-    return [top, missedNote(wd), startPrompt(wd, plan), nowPanel(day, plan, wd, pd, prev), h('div', { class: 'cols' }, todayPanel(day, plan, wd), h('div', { style: 'display:flex;flex-direction:column;gap:22px;min-width:0' }, sitesPanel(), prevPanel(day, pd, prev, wd), upcomingPanel(wd)))];
+    return [top, missedNote(wd), autoNote(), startPrompt(wd, plan), nowPanel(day, plan, wd, pd, prev), h('div', { class: 'cols' }, todayPanel(day, plan, wd), h('div', { style: 'display:flex;flex-direction:column;gap:22px;min-width:0' }, sitesPanel(), prevPanel(day, pd, prev, wd), upcomingPanel(wd)))];
   }
   function startForm(wd, cur) {
     if (ui.startNew == null) ui.startNew = cur || '09:00';
@@ -826,7 +830,7 @@
           h('span', { class: 'num' }, cd.getDate()),
           d.mark ? h('span', { class: 'mk m-' + d.mark.type }, MARKS[d.mark.type] || 'Marked') : null,
           miss.length ? h('span', { class: 'mk m-missed' }, missedLabel(ds, miss)) : null,
-          changed ? h('span', { class: 'chg' }, 'Schedule changed') : null,
+          changed ? h('span', { class: 'chg' }, d.auto ? 'Auto-planned' : 'Schedule changed') : null,
           m > 0 ? h('span', { class: 'fill' }, h('i', { class: frac >= 1 ? 'full' : '', style: 'width:' + Math.round(frac * 100) + '%' })) : null));
       })(new Date(start.getFullYear(), start.getMonth(), start.getDate() + i));
     }
@@ -859,11 +863,11 @@
       add(p, [h('h2', null, 'Schedule for this day'), started.length ? h('p', { class: 'hint' }, started.length + ' block(s) already started today are kept as they are.') : null,
         blockEditor(ui.dayEdit.blocks, 'd', null, subjects()),
         h('div', { class: 'row' }, btn('Save this day’s schedule', '', function () {
-          var blocks = ui.dayEdit.blocks.map(cleanBlock); ui.dayEdit = null; mutateDay(date, function (x) { x.plan = started.concat(blocks); });
+          var blocks = ui.dayEdit.blocks.map(cleanBlock); ui.dayEdit = null; mutateDay(date, function (x) { x.plan = started.concat(blocks); x.auto = null; });
         }), btn('Cancel', 'quiet', function () { ui.dayEdit = null; render(true); }))]);
     } else {
       var custom = !!d.plan && !hasEntries(d) && !d.active;
-      add(p, [h('div', { class: 'calhead' }, h('h2', null, 'Schedule for this day'), custom ? h('span', { class: 'pill open' }, 'Changed for this day') : null),
+      add(p, [h('div', { class: 'calhead' }, h('h2', null, 'Schedule for this day'), custom ? h('span', { class: 'pill open' }, d.auto ? 'Auto-planned' : 'Changed for this day') : null),
         plan.length ? h('ul', { class: 'plain' }, plan.map(function (b) { return h('li', null, h('span', null, b.title, b.kind === 'study' ? [' ', chip(b.track)] : null), h('span', { class: 'mins' }, dayPill(b, d, missId, past), fmtDur(b.minutes))); })) : h('p', { class: 'muted' }, 'Nothing planned.'),
         miss.length ? h('p', { class: 'hint' }, 'Missed blocks break your streak. If this was a planned day off, choose Off day above and save the mark.') : null,
         h('p', { class: 'hint' }, fmtDur(plan.filter(isStudy).reduce(function (a, b) { return a + b.minutes; }, 0)) + ' of study' + (startOf(date) ? ', starts at ' + fmtHM(startOf(date)) : '') + (past ? '' : ', ' + DOW[parseDate(date).getDay()] + ' schedule' + (custom ? ' with changes' : ''))),
@@ -915,6 +919,218 @@
     return box;
   }
 
+  // ---------- Auto-plan ----------
+  // A rule-based planner: no AI and no outside service. It reads only this account's own record and proposes the
+  // days from tomorrow to Sunday as one-day plans. The weekly schedule stays the base, and nothing changes until
+  // the plan is accepted. Turning it off puts the days it planned back on the weekly schedule.
+  function autoRange() { var from = addDays(todayStr(), 1); return { from: from, to: addDays(from, 6 - (parseDate(from).getDay() + 6) % 7) }; }
+  function autoDue() { var a = S.schedule && S.schedule.auto; return !!(a && a.on && !S.fresh && (!a.until || a.until < autoRange().from)); }
+  function isRecallBlock(b, subs) { var x = subjOf(b.track, subs); return /recall|review|revis/i.test(b.title) || !!(x && /^(review|recall|revision)$/i.test(x.name.trim())); }
+  function nameIn(name, text) { // is a subject named in a calendar note? whole name, or any of its words of four letters or more
+    var esc = function (w) { return w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }, has = function (w) { return new RegExp('(^|[^a-z0-9])' + esc(w) + '([^a-z0-9]|$)').test(text); };
+    name = name.toLowerCase().trim(); if (!name) return false;
+    return has(name) || name.split(/\s+/).some(function (w) { return w.length >= 4 && has(w); });
+  }
+  function autoPlan() {
+    var r = autoRange(), t = todayStr(), since = sinceDate(), subs = subjects(), out = { from: r.from, to: r.to, days: [], why: [] }, i, ds;
+    var name = function (id) { var x = subjOf(id, subs); return x ? x.name : 'Other'; };
+
+    // 1. The record: the 14 days before today.
+    var P = {}, A = {}, histDays = 0, missedQ = {}, started = 0, brokenN = 0, spent = [];
+    for (i = 1; i <= 14; i++) {
+      (function (date, recent) {
+        var raw = S.days[date] || {}, ent = raw.entries || {}, any = false;
+        if (date < since || (raw.mark && raw.mark.type === 'off')) return;
+        planOf(date).forEach(function (b) {
+          var e = ent[b.id]; if (b.kind !== 'study' || (e && e.status === 'moved')) return;
+          any = true; P[b.track] = (P[b.track] || 0) + b.minutes;
+          if (e && (e.status === 'done' || e.status === 'broken')) {
+            A[b.track] = (A[b.track] || 0) + (e.status === 'done' ? e.minutes : (e.spentMin || 0)); started++;
+            if (e.status === 'broken') { brokenN++; spent.push(e.spentMin || 0); }
+          } else if (recent && !isRecallBlock(b, subs)) (missedQ[b.track] = missedQ[b.track] || []).push({ b: b, on: date });
+        });
+        if (any) histDays++;
+      })(addDays(t, -i), i <= 7);
+    }
+
+    // 2. The days to plan, each starting from the weekly schedule.
+    var slots = [], T = {};
+    for (ds = r.from; ds <= r.to; ds = addDays(ds, 1)) {
+      (function (date) {
+        var raw = S.days[date] || {}, day = { date: date, blocks: [], note: null, fixed: false };
+        if (hasEntries(raw) || raw.active) { day.fixed = true; day.blocks = clone(planOf(date)); day.note = 'Already started, so it is left as it is.'; }
+        else if (raw.mark && raw.mark.type === 'off') day.note = 'Off day in your calendar, so nothing is planned.';
+        else if (raw.plan && !raw.auto) { day.fixed = true; day.blocks = clone(raw.plan); day.note = 'You changed this day yourself, so it is left as it is.'; }
+        else day.blocks = clone(tmpl(date));
+        out.days.push(day); if (day.fixed) return;
+        day.blocks.forEach(function (b) { if (b.kind !== 'study' || isRecallBlock(b, subs) || !subjOf(b.track, subs)) return; slots.push({ day: day, b: b }); T[b.track] = (T[b.track] || 0) + b.minutes; });
+      })(ds);
+    }
+
+    // 3. Catch-up and deadlines: the share of time each subject should get.
+    var ids = Object.keys(T), sumP = 0, sumA = 0, total = 0, wantSum = 0, want = {}, ratio = {}, boost = {};
+    ids.forEach(function (id) { if (P[id]) { sumP += P[id]; sumA += A[id] || 0; } total += T[id]; });
+    var enough = histDays >= 3 && sumP > 0, mean = sumP ? sumA / sumP : 1;
+    for (i = 0; i <= 14; i++) {
+      (function (date, f) {
+        var mk = S.days[date] && S.days[date].mark; if (!mk || !/^(interview|exam|deadline)$/.test(mk.type)) return;
+        var hit = subs.filter(function (x) { return T[x.id] && nameIn(x.name, (mk.note || '').toLowerCase()); });
+        hit.forEach(function (x) { if (!boost[x.id] || f > boost[x.id].f) boost[x.id] = { f: f, date: date, type: mk.type }; });
+        if (!hit.length) out.why.push(MARKS[mk.type] + ' on ' + fmtDate(date) + ': its note names none of your subjects, so no subject gets extra time for it. Add a subject name to the note to change that.');
+      })(addDays(t, i), i <= 7 ? 1.5 : 1.25);
+    }
+    ids.forEach(function (id) {
+      ratio[id] = enough && P[id] ? (A[id] || 0) / P[id] : mean;
+      var f = enough ? Math.max(0.5, Math.min(1.5, 1 + (mean - ratio[id]))) : 1; if (boost[id]) f *= boost[id].f;
+      want[id] = T[id] * f; wantSum += want[id];
+    });
+    ids.forEach(function (id) { want[id] = wantSum ? want[id] * total / wantSum : T[id]; });
+
+    // Move whole blocks from the subject furthest ahead to the one furthest behind, while that brings both closer to their share.
+    var have = clone(T), count = {}, pool = {}, poolAt = {}, used = {}, gains = {}, n = 0;
+    slots.forEach(function (x) { count[x.b.track] = (count[x.b.track] || 0) + 1; });
+    [1, 2, 3, 4, 5, 6, 0].forEach(function (d) {
+      (S.schedule.week[d] || []).forEach(function (b) {
+        if (b.kind !== 'study' || isRecallBlock(b, subs)) return; var list = pool[b.track] = pool[b.track] || [];
+        if (!list.some(function (x) { return x.title === b.title; })) list.push(b);
+      });
+    });
+    var content = function (id, day) { // what goes into a block a subject gains: a block it missed in the last week, else its usual blocks in turn
+      var q = missedQ[id] || [], list = pool[id] || [], i2, m, onDay = function (title) { return day.blocks.some(function (x) { return x.kind === 'study' && x.title === title; }); };
+      for (i2 = 0; i2 < q.length; i2++) { m = q[i2]; if (used[id + '|' + m.b.title] || onDay(m.b.title)) continue; used[id + '|' + m.b.title] = 1; return { b: m.b, why: 'Missed ' + fmtDate(m.on) }; }
+      poolAt[id] = poolAt[id] || 0;
+      for (i2 = 0; i2 < list.length; i2++) { m = list[(poolAt[id] + i2) % list.length]; if (!onDay(m.title)) { poolAt[id] += i2 + 1; return { b: m, why: 'Catch-up' }; } } // prefer a title the day does not have yet
+      return { b: list.length ? list[poolAt[id]++ % list.length] : { title: name(id), task: '', links: [] }, why: 'Catch-up' };
+    };
+    while (n < 8 && ids.length > 1) {
+      var u = ids[0], o = ids[0], best = null;
+      ids.forEach(function (id) { if (want[id] - have[id] > want[u] - have[u]) u = id; if (want[id] - have[id] < want[o] - have[o]) o = id; });
+      var gu = want[u] - have[u], go = have[o] - want[o];
+      if (u === o || count[o] <= 1) break;
+      slots.forEach(function (x) {
+        if (x.b.track !== o || x.b._why) return;
+        var m = x.b.minutes, gain = gu + go - Math.abs(gu - m) - Math.abs(go - m); if (gain < m) return;
+        var same = x.day.blocks.filter(function (y) { return y.kind === 'study' && y.track === u; }).length, score = gain * 100 - same * 50 - (boost[u] && x.day.date > boost[u].date ? 100000 : 0); // extra time for a deadline goes before it
+        if (!best || score > best.score) best = { b: x.b, day: x.day, score: score };
+      });
+      if (!best) break;
+      var bb = best.b, c = content(u, best.day);
+      if (boost[u] && c.why === 'Catch-up') c.why = 'For ' + fmtDate(boost[u].date);
+      have[o] -= bb.minutes; have[u] += bb.minutes; count[o]--; count[u] = (count[u] || 0) + 1;
+      gains[u] = gains[u] || { n: 0, from: {} }; gains[u].n++; gains[u].from[o] = 1;
+      bb._was = bb.title; bb.id = newId(); bb.track = u; bb.title = c.b.title; bb.task = c.b.task || ''; bb.links = clone(c.b.links || []); bb._why = c.why; n++;
+    }
+    Object.keys(gains).forEach(function (id) {
+      var g = gains[id], bits = [];
+      if (enough && ratio[id] < mean - 0.05) bits.push(Math.round(ratio[id] * 100) + '% of its planned time was done in the last 14 days, against ' + Math.round(mean * 100) + '% overall');
+      if (boost[id]) bits.push('your ' + MARKS[boost[id].type].toLowerCase() + ' note on ' + fmtDate(boost[id].date) + ' names it');
+      out.why.push(name(id) + ' gets ' + g.n + (g.n === 1 ? ' more block' : ' more blocks') + ', taken from ' + Object.keys(g.from).map(name).join(' and ') + (bits.length ? ': ' + bits.join(', and ') + '.' : '.'));
+    });
+    if (!n) out.why.push(!enough ? 'There are fewer than 3 days of record so far, so every subject keeps its usual share.' : 'Time per subject is in balance, so no blocks are swapped.');
+
+    // 4. Shorter blocks when blocks are often stopped early.
+    if (started >= 4 && brokenN >= 3 && brokenN / started >= 0.3) {
+      spent.sort(function (a, b) { return a - b; });
+      var med = spent[Math.floor(spent.length / 2)], limit = Math.max(50, Math.round(med / 5) * 5 + 20), cut = 0;
+      out.days.forEach(function (day) {
+        if (day.fixed) return; var next = [];
+        day.blocks.forEach(function (b) {
+          var m = b.minutes, a = Math.ceil((m - 5) / 10) * 5, rest = m - 5 - a;
+          if (b.kind !== 'study' || isRecallBlock(b, subs) || m < limit || rest < 15) { next.push(b); return; }
+          var p1 = clone(b), p2 = clone(b); p1.minutes = a; p2.minutes = rest; p2.id = newId();
+          p1.title = short(b.title, 108) + ' (part 1)'; p2.title = short(b.title, 108) + ' (part 2)'; p1._why = p2._why = b._why || 'Split';
+          next.push(p1, { id: newId(), kind: 'break', track: 'rest', title: 'Short break', minutes: 5, task: 'Stand up and look away from the screen.', links: [] }, p2); cut++;
+        });
+        day.blocks = next;
+      });
+      if (cut) out.why.push(brokenN + ' of the ' + started + ' blocks you started in the last 14 days were stopped early, usually after about ' + med + ' min. Blocks of ' + limit + ' min or more are split in two with a 5 min break.');
+    }
+
+    // 5. Spaced recall: what was studied one, three and seven days earlier is listed in the day's Recall block.
+    var titlesOn = function (date) {
+      var seen = {}, list = [], put = function (x) { x = String(x).replace(/ \(part [12]\)$/, ''); if (!seen[x]) { seen[x] = 1; list.push(x); } };
+      if (date > t) { var pd = out.days.filter(function (x) { return x.date === date; })[0]; (pd ? pd.blocks : []).forEach(function (b) { if (b.kind === 'study' && !isRecallBlock(b, subs)) put(b.title); }); }
+      else { var d0 = getDay(date); planOf(date).forEach(function (b) {
+        var e = d0.entries[b.id]; if (b.kind !== 'study' || isRecallBlock(b, subs)) return;
+        if (e ? (e.status === 'done' || (e.status === 'broken' && e.spentMin)) : date === t) put(b.title); }); }
+      return list.slice(0, 3);
+    };
+    var added = 0, listed = 0;
+    out.days.forEach(function (day) {
+      if (day.fixed || !day.blocks.some(isStudy)) return;
+      var parts = [['The day before', titlesOn(addDays(day.date, -1))], ['Three days before', titlesOn(addDays(day.date, -3))], ['A week before', titlesOn(addDays(day.date, -7))]].filter(function (x) { return x[1].length; });
+      if (!parts.length) return;
+      var task = ('From memory, write the key idea of each, then check your notes. ' + parts.map(function (x) { return x[0] + ': ' + x[1].join('; ') + '.'; }).join(' ')).slice(0, 600);
+      var rb = day.blocks.filter(function (b) { return b.kind === 'study' && isRecallBlock(b, subs); })[0];
+      if (rb) { rb.task = task; listed++; return; }
+      var rev = subs.filter(function (x) { return /^(review|recall|revision)$/i.test(x.name.trim()); })[0], last = day.blocks.filter(isStudy).pop();
+      day.blocks.push({ id: newId(), kind: 'study', track: rev ? rev.id : last.track, title: 'Recall', minutes: 15, task: task, links: [], _why: 'Added' }); added++;
+    });
+    if (listed) out.why.push('Recall blocks now list what is due for review: what you studied the day before, three days before and a week before.');
+    if (added) out.why.push('A 15 min Recall block is added to ' + (added === 1 ? '1 day' : added + ' days') + ' with something due for review, which is one, three and seven days after you study it.');
+    return out;
+  }
+  function autoAccept(p) {
+    var n = 0;
+    p.days.forEach(function (day) {
+      if (day.fixed || ui.autoSkip[day.date]) return;
+      var blocks = day.blocks.map(function (b) { return cleanBlock(b); }); n++;
+      mutateDay(day.date, function (d) { d.plan = blocks; d.auto = true; });
+    });
+    S.schedule.auto = { on: true, until: p.to }; ui.autoSkip = {}; ui.autoReplan = false;
+    ui.autoMsg = n ? 'Planned ' + n + (n === 1 ? ' day' : ' days') + ', up to ' + fmtDate(p.to) + '. You can still change any single day in the Calendar.' : 'No days were changed.';
+    saveSettings(); render(true);
+  }
+  function autoOff() { // the exit: days it planned and that have not started go back to the weekly schedule
+    var t = todayStr(), n = 0;
+    Object.keys(S.days).forEach(function (k) { var d = S.days[k]; if (k >= t && d.auto && !hasEntries(d) && !d.active) { n++; mutateDay(k, function (x) { x.plan = null; }); } });
+    S.schedule.auto = { on: false }; ui.autoSkip = {}; ui.autoReplan = false;
+    ui.autoMsg = 'Auto-plan is off.' + (n ? ' ' + n + (n === 1 ? ' day is' : ' days are') + ' back on your weekly schedule.' : '');
+    saveSettings(); render(true);
+  }
+  function autoNote() { // on To-do, when a plan is waiting for a decision
+    if (!autoDue()) return null; var r = autoRange();
+    return h('p', { class: 'note' }, 'Auto-plan has a plan ready for ' + (r.from === r.to ? fmtDate(r.from) : fmtDate(r.from) + ' to ' + fmtDate(r.to)) + '. ',
+      h('button', { class: 'linkbtn', type: 'button', onclick: function () { go('schedule'); } }, 'Review it'));
+  }
+  function autoPanel() {
+    var a = S.schedule.auto || {}, head = function (pill) { return h('div', { class: 'calhead' }, h('h2', null, 'Auto-plan'), pill); };
+    var msg = ui.autoMsg ? h('p', { class: 'note', role: 'status' }, ui.autoMsg) : null;
+    if (!a.on) return h('section', { class: 'panel' }, head(h('span', { class: 'pill' }, 'Off')), msg,
+      h('p', { class: 'sub' }, 'Let the app plan each week from your own record. It follows fixed rules, uses no AI, and reads only your account. Your weekly schedule below stays the base, and no plan applies until you accept it.'),
+      h('ul', { class: 'why' },
+        h('li', null, 'A subject you fell behind in gets blocks from the subject you are furthest ahead in.'),
+        h('li', null, 'Blocks you missed in the last week come back first.'),
+        h('li', null, 'The Recall block lists what you studied one, three and seven days earlier.'),
+        h('li', null, 'A subject named in the note of an interview, exam or deadline in the next two weeks gets more time.'),
+        h('li', null, 'If you often stop blocks early, long blocks are split in two.')),
+      h('div', { class: 'row' }, btn('Turn on auto-plan', '', function () { S.schedule.auto = { on: true }; ui.autoMsg = null; saveSettings(); render(true); })));
+    var off = btn('Turn off auto-plan', 'quiet', autoOff);
+    if (!autoDue() && !ui.autoReplan) return h('section', { class: 'panel' }, head(h('span', { class: 'pill done' }, 'On')), msg,
+      h('p', { class: 'sub' }, 'Settled up to ' + fmtDate(a.until) + '. The next plan is offered on that day, for the week after.'),
+      h('div', { class: 'row' }, btn('Plan again from tomorrow', 'quiet', function () { ui.autoReplan = true; ui.autoMsg = null; render(true); }), off),
+      h('p', { class: 'hint' }, 'Turning it off puts the days it planned, and that you have not started, back on your weekly schedule.'));
+    var p = autoPlan();
+    return h('section', { class: 'panel' }, head(h('span', { class: 'pill open' }, 'Plan to review')),
+      h('h3', { class: 'sub3' }, 'Plan for ' + (p.from === p.to ? fmtDate(p.from) : fmtDate(p.from) + ' to ' + fmtDate(p.to))),
+      h('ul', { class: 'why' }, p.why.map(function (w) { return h('li', null, w); })),
+      p.days.map(function (day) {
+        var study = day.blocks.filter(isStudy), mins = study.reduce(function (x, b) { return x + b.minutes; }, 0), id = 'au-' + day.date;
+        var label = [h('strong', null, fmtDate(day.date)), ' ', h('span', { class: 'fmeta' }, mins ? fmtDur(mins) : 'nothing planned')];
+        return h('div', { class: 'aday' },
+          day.fixed ? h('div', null, label) : h('label', { class: 'check', for: id }, h('input', { type: 'checkbox', id: id, checked: !ui.autoSkip[day.date], onchange: function (ev) { ui.autoSkip[day.date] = !ev.target.checked; } }), label),
+          day.note ? h('p', { class: 'hint' }, day.note) : null,
+          study.length ? h('ul', { class: 'plain' }, study.map(function (b) {
+            return h('li', null, h('span', null, b.title, ' ', chip(b.track), b._was ? h('span', { class: 'hint' }, ' instead of ' + b._was) : null),
+              h('span', { class: 'mins' }, b._why ? [h('span', { class: 'pill open' }, b._why), ' '] : null, fmtDur(b.minutes)));
+          })) : null);
+      }),
+      h('div', { class: 'row' }, btn('Use this plan', '', function () { autoAccept(p); }),
+        ui.autoReplan ? btn('Cancel', 'quiet', function () { ui.autoReplan = false; ui.autoSkip = {}; render(true); })
+          : btn('Keep my weekly schedule', 'quiet', function () { S.schedule.auto = { on: true, until: p.to }; ui.autoSkip = {}; ui.autoMsg = 'Your weekly schedule is kept up to ' + fmtDate(p.to) + '.'; saveSettings(); render(true); }), off),
+      h('p', { class: 'hint' }, 'Untick a day to leave it on your weekly schedule. After accepting, you can still change any single day in the Calendar.'));
+  }
+
   // ----- Weekly schedule -----
   function scheduleView() {
     if (!ui.week) { ui.week = clone(S.schedule.week); ui.subs = clone(S.schedule.subjects); ui.starts = null; ui.weekDirty = false; }
@@ -922,7 +1138,7 @@
     var dirty = function () { ui.weekDirty = true; var sv = $('save-week'), ds = $('discard-week'); if (sv) sv.disabled = false; if (ds) ds.disabled = false; };
     var order = [1, 2, 3, 4, 5, 6, 0], dow = ui.dow, wd = workDate();
     var save = function () {
-      var next = cleanSchedule({ subjects: ui.subs, week: ui.week, starts: ui.starts, since: sinceDate() }); S.schedule = next; S.fresh = false; ui.week = clone(next.week); ui.subs = clone(next.subjects); ui.starts = clone(next.starts || {}); ui.weekDirty = false; ui.importMsg = null;
+      var next = cleanSchedule({ subjects: ui.subs, week: ui.week, starts: ui.starts, since: sinceDate(), auto: S.schedule.auto }); S.schedule = next; S.fresh = false; ui.week = clone(next.week); ui.subs = clone(next.subjects); ui.starts = clone(next.starts || {}); ui.weekDirty = false; ui.importMsg = null;
       saveSettings(); render(true);
     };
     var file = h('input', { type: 'file', id: 'import-file', accept: '.json,application/json', hidden: true, onchange: function (ev) {
@@ -944,6 +1160,7 @@
           h('button', { class: 'btn quiet', type: 'button', id: 'discard-week', disabled: !ui.weekDirty, onclick: function () { ui.week = null; ui.subs = null; ui.starts = null; ui.importMsg = null; render(true); } }, 'Discard changes'))),
       ui.importMsg ? h('p', { class: 'note' }, ui.importMsg) : null,
       started && dow === parseDate(wd).getDay() ? h('p', { class: 'note' }, 'Today has already started, so changes to ' + DOW[dow] + ' apply from next week. To change the rest of today, use Change today’s schedule.') : null,
+      autoPanel(),
       h('section', { class: 'panel' },
         h('div', { class: 'daytabs', role: 'group', 'aria-label': 'Day of the week' }, order.map(function (d) {
           return h('button', { class: 'daytab', type: 'button', 'aria-pressed': d === dow ? 'true' : 'false', onclick: function () { ui.dow = d; render(true); } }, DOW[d]); })),
@@ -1001,7 +1218,7 @@
     return { schedule: cleanSchedule({ subjects: subs, week: week, starts: starts }) };
   }
   function applySchedule(next, msg) {
-    next.since = sinceDate();
+    next.since = sinceDate(); if (S.schedule && S.schedule.auto) next.auto = S.schedule.auto;
     S.schedule = next; S.fresh = false; ui.week = null; ui.subs = null; ui.starts = null; ui.weekDirty = false;
     saveSettings();
     go('schedule'); ui.importMsg = msg; render(true);
