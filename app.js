@@ -1,0 +1,686 @@
+/* Study Lock: block timer, daily log, calendar and schedule editor. Data lives in Supabase behind Google sign-in. */
+(function () {
+  'use strict';
+
+  var CFG = window.STUDY_LOCK_CONFIG || {};
+  var IS_LOCAL = /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
+  var BUCKET = 'study-resources', MAX_FILE = 50 * 1024 * 1024;
+  var MIN_NOTE = 15, MIN_REASON = 10, MIN_RECALL = 30;
+  var LS_LOCAL = 'studylock.local', LS_DRAFT = 'studylock.draft', LS_CHIME = 'studylock.chime';
+  var TRACKS = { dsa: 'DSA', infra: 'Inference', design: 'System design', ops: 'Kubernetes', review: 'Review', rest: 'Break' };
+  var MARKS = { off: 'Off day', interview: 'Interview', exam: 'Exam or contest', class: 'Class', deadline: 'Deadline', other: 'Marked' };
+  var DOW = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  var VIEWS = { today: 'Today', calendar: 'Calendar', schedule: 'Schedule', log: 'Log', resources: 'Resources' };
+
+  // ---------- Small helpers ----------
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  function dateStr(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+  function parseDate(s) { var p = s.split('-'); return new Date(+p[0], +p[1] - 1, +p[2]); }
+  function addDays(s, n) { var d = parseDate(s); d.setDate(d.getDate() + n); return dateStr(d); }
+  function dayDiff(a, b) { return Math.round((parseDate(a) - parseDate(b)) / 86400000); }
+  function fmtDate(s, long) { return parseDate(s).toLocaleDateString(undefined, long ? { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' } : { weekday: 'short', day: 'numeric', month: 'short' }); }
+  function fmtTime(ts) { return new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); }
+  function fmtDur(min) { min = Math.round(min); var hh = Math.floor(min / 60), m = min % 60; return hh ? (hh + 'h ' + pad(m) + 'm') : (m + 'm'); }
+  function fmtClock(ms) { var s = Math.max(0, Math.ceil(ms / 1000)); var hh = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60; return (hh ? hh + ':' + pad(m) : m) + ':' + pad(x); }
+  function fmtOffset(min) { return Math.floor(min / 60) + ':' + pad(min % 60); }
+  function fmtSize(n) { return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(0) + ' KB' : (n / 1048576).toFixed(1) + ' MB'; }
+  function clone(o) { return JSON.parse(JSON.stringify(o)); }
+  function newId() { return 'b' + Math.random().toString(36).slice(2, 9); }
+  function now() { return Date.now(); }
+  function todayStr() { return dateStr(new Date()); }
+  function $(id) { return document.getElementById(id); }
+
+  // Text is always added as text, never as markup.
+  function h(tag, props) {
+    var e = document.createElement(tag), k, val;
+    for (k in (props || {})) {
+      var v = props[k];
+      if (v == null || v === false) continue;
+      if (k === 'class') e.className = v;
+      else if (k.slice(0, 2) === 'on') e.addEventListener(k.slice(2), v);
+      else if (k === 'value') val = v;
+      else if (k === 'checked') e.checked = !!v;
+      else if (k === 'style') e.style.cssText = v;
+      else if (v === true) e.setAttribute(k, '');
+      else e.setAttribute(k, v);
+    }
+    for (var i = 2; i < arguments.length; i++) add(e, arguments[i]);
+    if (val != null) e.value = val;
+    return e;
+  }
+  function add(e, c) {
+    if (c == null || c === false) return;
+    if (Array.isArray(c)) { c.forEach(function (x) { add(e, x); }); return; }
+    e.appendChild(c.nodeType ? c : document.createTextNode(String(c)));
+  }
+  function linkList(links) {
+    var safe = (links || []).filter(function (l) { return /^https:\/\//.test(l[1]); });
+    if (!safe.length) return null;
+    return h('div', { class: 'links' }, safe.map(function (l) { return h('a', { href: l[1], target: '_blank', rel: 'noopener' }, l[0]); }));
+  }
+  function chip(track) { return h('span', { class: 'chip t-' + track }, TRACKS[track] || track); }
+  function markChip(m) { return h('span', { class: 'chip m-' + m.type }, MARKS[m.type] || 'Marked'); }
+  function btn(label, cls, onclick, disabled) { return h('button', { class: 'btn ' + (cls || ''), type: 'button', onclick: onclick, disabled: !!disabled }, label); }
+
+  // ---------- Default schedule (a neutral template; your own plan is imported or edited in the Schedule view) ----------
+  function sb_(title, track, minutes, task) { return { id: newId(), kind: 'study', track: track, title: title, minutes: minutes, task: task || '', links: [] }; }
+  function bk_(minutes) { return { id: newId(), kind: 'break', track: 'rest', title: 'Break', minutes: minutes, task: 'Away from the screen.', links: [] }; }
+  function defaultSchedule() {
+    var week = {};
+    for (var d = 1; d <= 5; d++) week[d] = [
+      sb_('DSA practice', 'dsa', 90, 'Class notes first, then assignments, then practice problems.'), bk_(10),
+      sb_('Inference and AI infrastructure', 'infra', 60, '45 minutes to learn, 15 to write notes from memory.'),
+      sb_('System design', 'design', 60, 'One lesson or one problem breakdown, in course order.'), bk_(5),
+      sb_('Recall', 'review', 15, 'Re-solve one problem from three days ago without looking.')];
+    week[6] = [sb_('Class notes and assignments', 'dsa', 120, 'Rewrite the class notes, then solve every assignment.'),
+      sb_('Timed system design', 'design', 60, '45 minutes drawing it yourself, 15 comparing with the reference.'),
+      sb_('Hands-on lab', 'ops', 60, 'One hands-on lesson.')];
+    week[0] = [sb_('Weekly contest', 'dsa', 90, 'Solve in order. No editorials during the contest.'),
+      sb_('Upsolve', 'dsa', 45, 'Finish the first problem you could not solve.'),
+      sb_('ML system design', 'design', 60, 'One lesson.'),
+      sb_('Weekly review', 'review', 45, 'Make up a missed block, or re-solve three problems you got wrong this week.')];
+    return { v: 1, week: week };
+  }
+  function cleanBlock(b) {
+    var kind = b && b.kind === 'break' ? 'break' : 'study';
+    var mins = Math.round(+(b && b.minutes)); if (!(mins >= 1)) mins = 30; if (mins > 600) mins = 600;
+    var links = Array.isArray(b && b.links) ? b.links.filter(function (l) { return Array.isArray(l) && /^https:\/\//.test(String(l[1])); }).slice(0, 12)
+      .map(function (l) { return [String(l[0] || l[1]).slice(0, 80), String(l[1]).slice(0, 500)]; }) : [];
+    return { id: (b && typeof b.id === 'string' && b.id) || newId(), kind: kind, track: kind === 'break' ? 'rest' : (TRACKS[b.track] && b.track !== 'rest' ? b.track : 'review'),
+      title: String((b && b.title) || (kind === 'break' ? 'Break' : 'Untitled block')).slice(0, 120), minutes: mins, task: String((b && b.task) || '').slice(0, 600), links: links };
+  }
+  function cleanSchedule(raw) {
+    if (!raw || typeof raw !== 'object' || !raw.week) return null;
+    var week = {}, seen = {};
+    for (var d = 0; d < 7; d++) {
+      var list = raw.week[d]; if (!Array.isArray(list)) list = [];
+      week[d] = list.slice(0, 20).map(cleanBlock).map(function (b) { if (seen[b.id]) b.id = newId(); seen[b.id] = 1; return b; });
+    }
+    return { v: 1, week: week };
+  }
+
+  // ---------- State ----------
+  var S = { screen: 'loading', user: null, mode: null, schedule: null, days: {}, saveError: null, authError: null, files: null, fileError: null, fileBusy: false };
+  var ui = { view: 'today', breaking: false, showAll: false, open: {}, calMonth: null, calSel: null, mark: null, dayEdit: null, week: null, weekDirty: false, dow: new Date().getDay(), confirmDel: null, importMsg: null };
+  var drafts = { note: '', reason: '', recall: '' };
+  var sb = null, writeChain = Promise.resolve(), pending = 0, audio = null, lastSig = '', lastPhase = '';
+
+  function isStudy(b) { return b.kind === 'study'; }
+  function hasEntries(d) { return !!(d && d.entries && Object.keys(d.entries).length); }
+  function tmpl(date) { var w = S.schedule && S.schedule.week; return (w && w[parseDate(date).getDay()]) || []; }
+  function planOf(date) { var d = S.days[date]; return (d && d.plan) || tmpl(date); }
+  function getDay(date) { var d = S.days[date] || {}; return { plan: d.plan || null, entries: d.entries || {}, active: d.active || null, recall: d.recall || null, mark: d.mark || null }; }
+  function targetOf(date) { return planOf(date).filter(isStudy).reduce(function (a, b) { return a + b.minutes; }, 0); }
+  function studiedMin(d) { var m = 0, k; for (k in (d.entries || {})) { var e = d.entries[k]; if (e.kind !== 'study') continue; m += e.status === 'done' ? e.minutes : (e.spentMin || 0); } return m; }
+  function doneCount(d) { var n = 0, k; for (k in (d.entries || {})) if (d.entries[k].kind === 'study' && d.entries[k].status === 'done') n++; return n; }
+  function hasNotes(d) { var k; for (k in (d.entries || {})) if (d.entries[k].learnt) return true; return false; }
+  function workDate() {
+    var t = todayStr(), y = addDays(t, -1), d = S.days[y], td = S.days[t];
+    if (d && d.active && d.active.endsAt > now() - 12 * 3600000 && !(td && (td.active || hasEntries(td)))) return y;
+    return t;
+  }
+  function prevDate(before) {
+    return Object.keys(S.days).filter(function (k) { if (k >= before) return false; var d = S.days[k], e; for (e in (d.entries || {})) if (d.entries[e].kind === 'study') return true; return false; }).sort().pop() || null;
+  }
+  function streak(wd) {
+    var n = 0, d = wd, i;
+    if (!(S.days[d] && doneCount(S.days[d]))) d = addDays(d, -1);
+    for (i = 0; i < 400; i++) {
+      var day = S.days[d];
+      if (day && doneCount(day)) n++;
+      else if (!(day && day.mark && day.mark.type === 'off')) break; // an off day does not break the streak
+      d = addDays(d, -1);
+    }
+    return n;
+  }
+  function phaseOf(d) { return !d.active ? 'idle' : (now() < d.active.endsAt ? 'running' : 'ended'); }
+
+  // ---------- Storage back ends ----------
+  var Cloud = {
+    loadAll: async function () {
+      var a = await sb.from('study_schedule').select('data').eq('user_id', S.user.id).maybeSingle();
+      if (a.error) throw a.error;
+      var b = await sb.from('study_days').select('day,data').eq('user_id', S.user.id).order('day', { ascending: false }).limit(1000);
+      if (b.error) throw b.error;
+      var days = {}; (b.data || []).forEach(function (r) { days[r.day] = r.data || {}; });
+      return { schedule: a.data ? a.data.data : null, days: days };
+    },
+    saveDay: async function (date, data) { var r = await sb.from('study_days').upsert({ user_id: S.user.id, day: date, data: data, updated_at: new Date().toISOString() }); if (r.error) throw r.error; },
+    saveSchedule: async function (data) { var r = await sb.from('study_schedule').upsert({ user_id: S.user.id, data: data, updated_at: new Date().toISOString() }); if (r.error) throw r.error; },
+    listFiles: async function () {
+      var r = await sb.storage.from(BUCKET).list(S.user.id, { limit: 1000, sortBy: { column: 'name', order: 'asc' } }); if (r.error) throw r.error;
+      return (r.data || []).filter(function (f) { return f.id; }).map(function (f) { return { name: f.name, size: (f.metadata && f.metadata.size) || 0, at: f.updated_at || f.created_at }; });
+    },
+    upload: async function (file, name) { var r = await sb.storage.from(BUCKET).upload(S.user.id + '/' + name, file, { upsert: true, contentType: file.type || 'application/octet-stream' }); if (r.error) throw r.error; },
+    fileUrl: async function (name) { var r = await sb.storage.from(BUCKET).createSignedUrl(S.user.id + '/' + name, 3600); if (r.error) throw r.error; return r.data.signedUrl; },
+    removeFile: async function (name) { var r = await sb.storage.from(BUCKET).remove([S.user.id + '/' + name]); if (r.error) throw r.error; }
+  };
+  var Local = { // only used when the page is opened from localhost with no Supabase settings
+    read: function () { try { return JSON.parse(localStorage.getItem(LS_LOCAL) || '{}') || {}; } catch (e) { return {}; } },
+    write: function (o) { localStorage.setItem(LS_LOCAL, JSON.stringify(o)); },
+    loadAll: async function () { var o = Local.read(); return { schedule: o.schedule || null, days: o.days || {} }; },
+    saveDay: async function (date, data) { var o = Local.read(); o.days = o.days || {}; o.days[date] = data; Local.write(o); },
+    saveSchedule: async function (data) { var o = Local.read(); o.schedule = data; Local.write(o); }
+  };
+  function store() { return S.mode === 'cloud' ? Cloud : Local; }
+  function queue(fn) {
+    pending++;
+    writeChain = writeChain.then(fn).then(function () { S.saveError = null; }, function (e) { S.saveError = (e && (e.message || e.code)) || 'unknown error'; })
+      .then(function () { pending--; render(true); });
+  }
+  function mutateDay(date, fn) {
+    var d = clone(getDay(date)); fn(d);
+    if (!d.plan && (hasEntries(d) || d.active)) d.plan = clone(tmpl(date)); // freeze the plan once the day has started
+    var out = {}; ['plan', 'active', 'recall', 'mark'].forEach(function (k) { if (d[k]) out[k] = d[k]; });
+    if (hasEntries(d)) out.entries = d.entries;
+    out.target = (d.plan || tmpl(date)).filter(isStudy).reduce(function (a, b) { return a + b.minutes; }, 0);
+    S.days[date] = out;
+    queue(function () { return store().saveDay(date, out); });
+    render(true);
+  }
+  async function reload() {
+    var all = await store().loadAll();
+    S.days = all.days;
+    S.schedule = cleanSchedule(all.schedule);
+    if (!S.schedule) { S.schedule = defaultSchedule(); }
+  }
+  function loadDraft(key) { try { var d = JSON.parse(localStorage.getItem(LS_DRAFT) || 'null'); return d && d.key === key ? d.text : ''; } catch (e) { return ''; } }
+  function storeDraft(key, text) { try { localStorage.setItem(LS_DRAFT, JSON.stringify({ key: key, text: text })); } catch (e) {} }
+
+  // ---------- Block actions ----------
+  function startBlock(block) {
+    var wd = workDate(); if (getDay(wd).active) return;
+    drafts.note = ''; drafts.reason = ''; ui.breaking = false; scheduleChime(block.minutes * 60);
+    mutateDay(wd, function (d) { var t = now(); d.active = { id: block.id, startedAt: t, endsAt: t + block.minutes * 60000 }; });
+  }
+  function skipBreak(block) { mutateDay(workDate(), function (d) { d.entries[block.id] = { kind: 'break', track: 'rest', title: block.title, minutes: block.minutes, status: 'skipped', endedAt: now() }; }); }
+  function closeBlock(block, text) {
+    var wd = workDate(), a = getDay(wd).active; if (!a || a.id !== block.id) return;
+    drafts.note = ''; storeDraft('', ''); stopChime();
+    mutateDay(wd, function (d) {
+      var t = now(), e = { kind: block.kind, track: block.track, title: block.title, minutes: block.minutes, status: 'done', startedAt: a.startedAt, endedAt: Math.min(t, a.endsAt) };
+      if (block.kind === 'study') e.learnt = text.trim(); else if (t < a.endsAt) e.spentMin = Math.round((t - a.startedAt) / 60000);
+      d.entries[block.id] = e; d.active = null;
+    });
+  }
+  function breakLock(block, reason, text) {
+    var wd = workDate(), a = getDay(wd).active; if (!a || a.id !== block.id) return;
+    var note = (text || '').trim(); drafts.note = ''; drafts.reason = ''; ui.breaking = false; storeDraft('', ''); stopChime();
+    mutateDay(wd, function (d) {
+      var t = now();
+      d.entries[block.id] = { kind: block.kind, track: block.track, title: block.title, minutes: block.minutes, status: 'broken', startedAt: a.startedAt, endedAt: t,
+        spentMin: Math.max(0, Math.round((Math.min(t, a.endsAt) - a.startedAt) / 60000)), reason: reason.trim(), learnt: note };
+      d.active = null;
+    });
+  }
+  function saveRecall(text, about) { drafts.recall = ''; mutateDay(workDate(), function (d) { d.recall = { text: text.trim(), about: about, at: now() }; }); }
+
+  // ---------- Chime (started only from the Lock click) ----------
+  function chimeOn() { try { return localStorage.getItem(LS_CHIME) !== '0'; } catch (e) { return true; } }
+  function scheduleChime(seconds) {
+    stopChime(); if (!chimeOn()) return;
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext; if (!AC) return; audio = new AC();
+      [0, 0.45, 0.9].forEach(function (off) {
+        var o = audio.createOscillator(), g = audio.createGain(), t0 = audio.currentTime + seconds + off;
+        o.type = 'sine'; o.frequency.value = 880;
+        g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(0.25, t0 + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.35);
+        o.connect(g); g.connect(audio.destination); o.start(t0); o.stop(t0 + 0.4);
+      });
+    } catch (e) { audio = null; }
+  }
+  function stopChime() { try { if (audio) audio.close(); } catch (e) {} audio = null; }
+
+  // ---------- Render ----------
+  function go(view) { ui.view = view; try { history.replaceState(null, '', '#' + view); } catch (e) {} if (view === 'resources') loadFiles(); render(true); window.scrollTo(0, 0); }
+
+  function render(force) {
+    var wd = S.screen === 'app' ? workDate() : '', phase = S.screen === 'app' ? phaseOf(getDay(wd)) : '';
+    var sig = JSON.stringify([S, ui, wd, phase, pending]);
+    if (!force && sig === lastSig) return;
+    lastSig = sig; lastPhase = phase;
+    var root = $('root'), act = document.activeElement, focusId = act && act.id, selS = null, selE = null;
+    if (focusId && (act.tagName === 'TEXTAREA' || (act.tagName === 'INPUT' && act.type === 'text'))) { try { selS = act.selectionStart; selE = act.selectionEnd; } catch (e) {} }
+    root.textContent = '';
+    if (S.screen !== 'app') { add(root, gateView()); return; }
+    add(root, [barView(), h('main', { class: 'wrap' }, alertView(),
+      ui.view === 'calendar' ? calendarView(wd) : ui.view === 'schedule' ? scheduleView() : ui.view === 'log' ? logView(wd) : ui.view === 'resources' ? resourcesView() : todayView(wd), footView())]);
+    if (focusId) { var el = $(focusId); if (el && el !== document.activeElement) { el.focus(); if (selS != null && el.setSelectionRange) { try { el.setSelectionRange(selS, selE); } catch (e) {} } } }
+    tick();
+  }
+
+  function gateView() {
+    var card = h('div', { class: 'card' }, h('h1', null, 'Study Lock'));
+    if (S.screen === 'loading') add(card, h('p', { class: 'muted' }, 'Loading…'));
+    else if (S.screen === 'setup') add(card, [
+      h('p', null, 'This site is not connected to its database yet.'),
+      h('ol', null, h('li', null, 'Create a Supabase project and run setup.sql in its SQL Editor.'), h('li', null, 'Turn on Google sign-in for the project.'),
+        h('li', null, 'Put the project URL and publishable key in config.js, then push.')),
+      h('p', { class: 'muted' }, 'The full steps are in SETUP.md next to the site folder on your Mac.')]);
+    else if (S.screen === 'signin') add(card, [
+      h('p', { class: 'muted' }, 'Sign in with the Google account this site was set up for.'),
+      h('button', { class: 'btn gbtn', type: 'button', onclick: signIn }, googleMark(), 'Sign in with Google'),
+      S.authError ? h('p', { class: 'alert' }, S.authError) : null]);
+    else if (S.screen === 'denied') add(card, [
+      h('p', null, 'This Google account is not on the allowed list for this site.'),
+      h('p', { class: 'muted' }, 'Signed in as ' + ((S.user && S.user.email) || 'an unknown account') + '. If this is your account, add its address to the study_allowed table in Supabase.'),
+      btn('Sign out', 'quiet', signOut)]);
+    else if (S.screen === 'broken') add(card, [
+      h('p', null, 'You are signed in, but the database did not answer as expected.'),
+      h('p', { class: 'alert' }, S.authError || 'Unknown error'),
+      h('p', { class: 'muted' }, 'This usually means setup.sql has not been run in the Supabase SQL Editor yet.'),
+      h('div', { class: 'row' }, btn('Try again', '', function () { location.reload(); }), btn('Sign out', 'quiet', signOut))]);
+    return h('div', { class: 'gate' }, card);
+  }
+  function googleMark() {
+    var ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg'); svg.setAttribute('viewBox', '0 0 48 48'); svg.setAttribute('aria-hidden', 'true');
+    [['#EA4335', 'M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z'],
+     ['#4285F4', 'M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z'],
+     ['#FBBC05', 'M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z'],
+     ['#34A853', 'M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z']
+    ].forEach(function (p) { var e = document.createElementNS(ns, 'path'); e.setAttribute('fill', p[0]); e.setAttribute('d', p[1]); svg.appendChild(e); });
+    return svg;
+  }
+
+  function barView() {
+    return h('header', { class: 'bar' }, h('span', { class: 'brand' }, 'Study Lock'),
+      h('nav', { 'aria-label': 'Views' }, Object.keys(VIEWS).map(function (v) {
+        return h('button', { class: 'tab', type: 'button', 'aria-current': ui.view === v ? 'page' : null, onclick: function () { go(v); } }, VIEWS[v]); })),
+      h('span', { class: 'who' }, S.mode === 'cloud' ? S.user.email : 'Local preview'),
+      S.mode === 'cloud' ? h('button', { class: 'out', type: 'button', onclick: signOut }, 'Sign out') : null);
+  }
+  function alertView() {
+    if (S.saveError) return h('p', { class: 'alert' }, 'The last change was not saved (' + S.saveError + '). It is still on this page. Check your connection, then make the change again.');
+    if (S.mode === 'local') return h('p', { class: 'note' }, 'Local preview: nothing is sent to a database, and data stays in this browser.');
+    return null;
+  }
+  function footView() {
+    var c = h('input', { type: 'checkbox', id: 'chime', checked: chimeOn(), onchange: function (ev) { try { localStorage.setItem(LS_CHIME, ev.target.checked ? '1' : '0'); } catch (e) {} } });
+    return h('footer', { class: 'foot' }, h('span', null, pending ? 'Saving…' : (S.mode === 'cloud' ? 'All changes are saved to your account.' : 'Saved in this browser only.')),
+      h('label', { for: 'chime' }, c, ' Chime when a block ends'));
+  }
+  function counter(len, min) { return h('span', { class: 'count' }, len >= min ? 'Ready to save' : (min - len) + ' more characters needed'); }
+  function setCount(el, len, min) { el.textContent = len >= min ? 'Ready to save' : (min - len) + ' more characters needed'; }
+  function noteField(id, labelText, placeholder, value, oninput) { return h('div', { class: 'field' }, h('label', { for: id }, labelText), h('textarea', { id: id, placeholder: placeholder, value: value, oninput: oninput })); }
+
+  // ----- Today -----
+  function todayView(wd) {
+    var day = getDay(wd), plan = planOf(wd), pd = prevDate(wd), prev = pd ? getDay(pd) : null;
+    var stat = function (l, v) { return h('div', null, h('dt', null, l), h('dd', null, v)); }, n = streak(wd);
+    var top = h('div', { class: 'top' },
+      h('div', null, h('h1', null, fmtDate(wd, true)), h('p', { class: 'dateline' }, day.mark ? [markChip(day.mark), day.mark.note ? ' ' + day.mark.note : null] : (wd !== todayStr() ? 'Continuing a block locked before midnight' : 'Four hours, in order.'))),
+      h('dl', { class: 'stats' }, stat('Studied today', fmtDur(studiedMin(day)) + ' of ' + fmtDur(targetOf(wd))), stat('Blocks closed', doneCount(day) + ' of ' + plan.filter(isStudy).length), stat('Streak', n + (n === 1 ? ' day' : ' days'))));
+    return [top, nowPanel(day, plan, wd, pd, prev), h('div', { class: 'cols' }, todayPanel(day, plan, wd), h('div', { style: 'display:flex;flex-direction:column;gap:22px;min-width:0' }, prevPanel(day, pd, prev, wd), upcomingPanel(wd)))];
+  }
+
+  function nowPanel(day, plan, wd, pd, prev) {
+    var n = h('section', { class: 'panel now' }), phase = phaseOf(day);
+    var block = day.active && plan.filter(function (b) { return b.id === day.active.id; })[0];
+    if (day.active && !block) block = { id: day.active.id, kind: 'study', track: 'review', title: 'Locked block', minutes: Math.round((day.active.endsAt - day.active.startedAt) / 60000), task: '', links: [] };
+
+    if (phase === 'running') {
+      n.className = 'panel now locked';
+      var key = wd + '/' + block.id; if (!drafts.note) drafts.note = loadDraft(key);
+      add(n, [h('p', { class: 'eyebrow' }, 'Locked', chip(block.track)), h('h3', null, block.title),
+        h('div', { class: 'clock', id: 'clock', role: 'timer' }, fmtClock(day.active.endsAt - now())), h('div', { class: 'pbar' }, h('i', { id: 'barfill' })),
+        h('p', { class: 'sub' }, 'Started ' + fmtTime(day.active.startedAt) + '. Unlocks at ' + fmtTime(day.active.endsAt) + '. No other block can start until then.'),
+        block.task ? h('p', { class: 'task' }, block.task) : null, linkList(block.links)]);
+      if (block.kind === 'break') { add(n, h('div', { class: 'row' }, btn('End break now', 'quiet', function () { closeBlock(block, ''); }))); return n; }
+      add(n, noteField('note', 'Notes as you go', 'Jot points here. They become your “what I learnt” entry when the block ends.', drafts.note, function (ev) { drafts.note = ev.target.value; storeDraft(key, drafts.note); }));
+      if (!ui.breaking) add(n, h('div', { class: 'row' }, btn('Break the lock…', 'quiet', function () { ui.breaking = true; render(true); })));
+      else {
+        var rc = counter(drafts.reason.trim().length, MIN_REASON), bb = btn('Break lock and record it', 'danger', function () { breakLock(block, drafts.reason, drafts.note); }, drafts.reason.trim().length < MIN_REASON);
+        add(n, [noteField('reason', 'Why are you stopping early? This is saved in your log as a broken block.', 'For example: urgent call from work', drafts.reason,
+          function (ev) { drafts.reason = ev.target.value; var l = drafts.reason.trim().length; bb.disabled = l < MIN_REASON; setCount(rc, l, MIN_REASON); }),
+          h('div', { class: 'row' }, bb, btn('Keep studying', 'quiet', function () { ui.breaking = false; drafts.reason = ''; render(true); }), rc)]);
+      }
+      return n;
+    }
+    if (phase === 'ended') {
+      if (block.kind === 'break') { add(n, [h('p', { class: 'eyebrow' }, 'Break over'), h('h3', null, 'Back to work'), h('div', { class: 'row' }, btn('Continue to the next block', '', function () { closeBlock(block, ''); }))]); return n; }
+      var key2 = wd + '/' + block.id; if (!drafts.note) drafts.note = loadDraft(key2);
+      var c = counter(drafts.note.trim().length, MIN_NOTE), sbtn = btn('Save and close block', '', function () { closeBlock(block, drafts.note); }, drafts.note.trim().length < MIN_NOTE);
+      add(n, [h('p', { class: 'eyebrow' }, 'Time is up', chip(block.track)), h('h3', null, block.title + ': what did you learn?'),
+        h('p', { class: 'sub' }, fmtDur(block.minutes) + ' locked, ' + fmtTime(day.active.startedAt) + ' to ' + fmtTime(day.active.endsAt) + '. The next block stays closed until this is written.'),
+        noteField('note', 'What I learnt', 'Problems solved, the idea behind each, and one thing you got wrong.', drafts.note,
+          function (ev) { drafts.note = ev.target.value; storeDraft(key2, drafts.note); var l = drafts.note.trim().length; sbtn.disabled = l < MIN_NOTE; setCount(c, l, MIN_NOTE); }),
+        h('div', { class: 'row' }, sbtn, c)]);
+      return n;
+    }
+    var next = plan.filter(function (b) { return !day.entries[b.id]; })[0];
+    if (!plan.length) { add(n, [h('p', { class: 'eyebrow' }, 'Now'), h('h3', null, 'No blocks are planned for today'), h('div', { class: 'row' }, btn('Change today’s schedule', '', function () { editDay(wd); }))]); return n; }
+    if (!next) { add(n, [h('p', { class: 'eyebrow' }, 'Now'), h('h3', null, 'Today is closed'), h('p', { class: 'sub' }, fmtDur(studiedMin(day)) + ' studied across ' + doneCount(day) + ' closed blocks. Tomorrow starts with recalling what you wrote today.')]); return n; }
+    if (next.kind === 'study' && prev && hasNotes(prev) && !day.recall) {
+      var c2 = counter(drafts.recall.trim().length, MIN_RECALL), rb = btn('Save recall and show my notes', '', function () { saveRecall(drafts.recall, pd); }, drafts.recall.trim().length < MIN_RECALL);
+      add(n, [h('p', { class: 'eyebrow' }, 'Before you start'), h('h3', null, 'What did you learn on ' + fmtDate(pd) + '?'),
+        h('p', { class: 'sub' }, 'Write it from memory. Your notes from that day stay hidden until you save this, then you can compare the two.'),
+        noteField('recall', 'From memory', 'Topics, the key idea of each, anything you remember getting wrong.', drafts.recall,
+          function (ev) { drafts.recall = ev.target.value; var l = drafts.recall.trim().length; rb.disabled = l < MIN_RECALL; setCount(c2, l, MIN_RECALL); }),
+        h('div', { class: 'row' }, rb, c2)]);
+      return n;
+    }
+    if (next.kind === 'break') {
+      add(n, [h('p', { class: 'eyebrow' }, 'Next'), h('h3', null, fmtDur(next.minutes) + ' break'), h('p', { class: 'task' }, next.task),
+        h('div', { class: 'row' }, btn('Start ' + next.minutes + ' minute break', '', function () { startBlock(next); }), btn('Skip break', 'quiet', function () { skipBreak(next); }))]);
+      return n;
+    }
+    add(n, [h('p', { class: 'eyebrow' }, 'Next', chip(next.track)), h('h3', null, next.title), next.task ? h('p', { class: 'task' }, next.task) : null, linkList(next.links),
+      h('div', { class: 'row' }, btn('Lock ' + fmtDur(next.minutes), '', function () { startBlock(next); }), h('span', { class: 'count' }, 'Once locked, the timer cannot be paused and blocks cannot be reordered.'))]);
+    return n;
+  }
+
+  function blockRows(day, plan, showState) {
+    var ul = h('ul', { class: 'blocks' }), off = 0, nextId = null;
+    plan.forEach(function (b) { if (!nextId && !day.entries[b.id] && !(day.active && day.active.id === b.id)) nextId = b.id; });
+    plan.forEach(function (b) {
+      var e = day.entries[b.id], live = day.active && day.active.id === b.id, pill = null;
+      if (showState) {
+        if (live) pill = h('span', { class: 'pill live' }, now() < day.active.endsAt ? 'Locked now' : 'Needs a note');
+        else if (e && e.status === 'done') pill = h('span', { class: 'pill done' }, b.kind === 'break' ? 'Taken' : 'Closed');
+        else if (e && e.status === 'broken') pill = h('span', { class: 'pill broken' }, 'Broken at ' + (e.spentMin || 0) + ' min');
+        else if (e && e.status === 'skipped') pill = h('span', { class: 'pill' }, 'Skipped');
+        else if (b.id === nextId && !day.active) pill = h('span', { class: 'pill next' }, 'Next');
+        else pill = h('span', { class: 'pill' }, 'Waiting');
+      } else pill = h('span', { class: 'when' }, fmtDur(b.minutes));
+      var li = h('li', { class: b.kind === 'break' ? 'break' : '' }, h('span', { class: 'when' }, fmtOffset(off) + '–' + fmtOffset(off + b.minutes)),
+        h('span', null, h('span', { class: 'name' }, b.title), b.kind === 'study' ? [' ', chip(b.track)] : null), pill);
+      if (showState && e && e.learnt) add(li, h('p', { class: 'note' }, e.learnt));
+      if (showState && e && e.status === 'broken' && e.reason) add(li, h('p', { class: 'note' }, 'Reason: ' + e.reason));
+      add(ul, li); off += b.minutes;
+    });
+    return ul;
+  }
+  function todayPanel(day, plan, wd) {
+    return h('section', { class: 'panel' }, h('div', { class: 'calhead' }, h('h2', null, 'Today’s blocks'), btn('Change today’s schedule', 'quiet small', function () { editDay(wd); }, !!day.active)),
+      plan.length ? blockRows(day, plan, true) : h('p', { class: 'muted' }, 'Nothing planned.'));
+  }
+  function entryList(d, hideNotes) {
+    var keys = Object.keys(d.entries || {}).filter(function (k) { return d.entries[k].kind === 'study'; }).sort(function (a, b) { return (d.entries[a].startedAt || 0) - (d.entries[b].startedAt || 0); });
+    var out = keys.map(function (k) {
+      var e = d.entries[k];
+      var pill = e.status === 'done' ? h('span', { class: 'pill done' }, 'Closed · ' + fmtDur(e.minutes)) : h('span', { class: 'pill broken' }, 'Broken at ' + (e.spentMin || 0) + ' of ' + e.minutes + ' min');
+      return h('div', { class: 'entry' }, h('div', { class: 'head' }, chip(e.track), h('span', { class: 'title' }, e.title), pill),
+        hideNotes ? h('p', { class: 'text empty' }, 'Hidden until you write today’s recall.') : (e.learnt ? h('p', { class: 'text' }, e.learnt) : h('p', { class: 'text empty' }, 'No note written.')),
+        (!hideNotes && e.status === 'broken' && e.reason) ? h('p', { class: 'text empty' }, 'Reason for stopping: ' + e.reason) : null);
+    });
+    return out;
+  }
+  function prevPanel(day, pd, prev, wd) {
+    var p = h('section', { class: 'panel' });
+    if (!prev) { add(p, [h('h2', null, 'Previous day'), h('p', { class: 'muted' }, 'Nothing logged before today. From tomorrow this panel shows what you wrote the day before, and asks you to recall it first.')]); return p; }
+    var gap = dayDiff(wd, pd);
+    add(p, [h('h2', null, gap === 1 ? 'Yesterday' : 'Last study day'), h('p', { class: 'muted' }, fmtDate(pd) + (gap > 1 ? ', ' + gap + ' days ago' : '') + ' · ' + fmtDur(studiedMin(prev)) + ' studied')]);
+    if (day.recall) add(p, h('div', { class: 'recallbox' }, h('span', { class: 'eyebrow' }, 'What you recalled today'), h('p', { class: 'text' }, day.recall.text)));
+    add(p, h('div', null, entryList(prev, hasNotes(prev) && !day.recall)));
+    return p;
+  }
+  function upcomingPanel(wd) {
+    var keys = Object.keys(S.days).filter(function (k) { return k > wd && S.days[k].mark; }).sort().slice(0, 4);
+    if (!keys.length) return null;
+    return h('section', { class: 'panel' }, h('h2', null, 'Coming up'), h('ul', { class: 'upcoming' }, keys.map(function (k) {
+      var m = S.days[k].mark, n = dayDiff(k, wd);
+      return h('li', null, markChip(m), ' ', fmtDate(k), ' · in ' + n + (n === 1 ? ' day' : ' days'), m.note ? [h('br'), h('span', { class: 'muted' }, m.note)] : null);
+    })));
+  }
+
+  // ----- Log -----
+  function logView(wd) {
+    var s = h('section', { class: 'panel' }, h('h2', null, 'Last 14 days'));
+    var strip = h('div', { class: 'strip', role: 'img', 'aria-label': 'Minutes studied on each of the last 14 days' });
+    for (var i = 13; i >= 0; i--) {
+      var ds = addDays(wd, -i), d = S.days[ds], m = d ? studiedMin(d) : 0, target = (d && d.target) || targetOf(ds) || 240, frac = Math.min(1, m / target);
+      add(strip, h('div', { class: 'day' + (i === 0 ? ' today' : ''), title: fmtDate(ds) + ': ' + fmtDur(m) + ' of ' + fmtDur(target) },
+        h('div', { class: 'col' }, h('i', { class: m <= 0 ? 'none' : (frac >= 1 ? 'full' : ''), style: 'height:' + Math.round(frac * 100) + '%' })),
+        h('span', { class: 'lab' }, parseDate(ds).toLocaleDateString(undefined, { weekday: 'narrow' }) + ' ' + parseDate(ds).getDate())));
+    }
+    add(s, [strip, h('p', { class: 'legend' }, h('span', { style: '--k: var(--good)' }, 'Full day'), h('span', { style: '--k: var(--accent)' }, 'Part of the day'), h('span', { style: '--k: var(--line)' }, 'Nothing locked'))]);
+    var list = h('section', { class: 'panel' }, h('h2', null, 'Daily log'));
+    var keys = Object.keys(S.days).filter(function (k) { return hasEntries(S.days[k]) || S.days[k].recall; }).sort().reverse();
+    if (!keys.length) add(list, h('p', { class: 'muted' }, 'No blocks closed yet. Each closed block and its note is listed here by day.'));
+    (ui.showAll ? keys : keys.slice(0, 10)).forEach(function (k, idx) {
+      var d = getDay(k), open = ui.open[k] != null ? ui.open[k] : idx === 0;
+      var broken = Object.keys(d.entries).filter(function (x) { return d.entries[x].status === 'broken'; }).length;
+      add(list, h('details', { class: 'dayrow', open: open, ontoggle: function (ev) { ui.open[k] = ev.target.open; } },
+        h('summary', null, h('span', { class: 'dname' }, fmtDate(k)), h('span', { class: 'dmins' }, fmtDur(studiedMin(d)) + ' of ' + fmtDur((S.days[k] && S.days[k].target) || 240)),
+          h('span', { class: 'pill done' }, doneCount(d) + ' closed'), broken ? h('span', { class: 'pill broken' }, broken + ' broken') : null, d.mark ? markChip(d.mark) : null),
+        h('div', { class: 'body' }, d.recall ? h('div', { class: 'entry' }, h('div', { class: 'head' }, h('span', { class: 'title' }, 'Recall of ' + (d.recall.about ? fmtDate(d.recall.about) : 'the day before'))), h('p', { class: 'text' }, d.recall.text)) : null, entryList(d, false))));
+    });
+    if (keys.length > 10) add(list, h('div', { class: 'row' }, btn(ui.showAll ? 'Show the last 10 days only' : 'Show all ' + keys.length + ' days', 'quiet', function () { ui.showAll = !ui.showAll; render(true); })));
+    return [s, list];
+  }
+
+  // ----- Calendar -----
+  function selectDay(date) { ui.calSel = date; var m = getDay(date).mark; ui.mark = { type: m ? m.type : '', note: m ? (m.note || '') : '' }; ui.dayEdit = null; }
+  function editDay(date) {
+    ui.view = 'calendar'; ui.calMonth = date.slice(0, 7); selectDay(date);
+    var d = getDay(date); ui.dayEdit = { date: date, blocks: clone(planOf(date).filter(function (b) { return !d.entries[b.id] && !(d.active && d.active.id === b.id); })) };
+    try { history.replaceState(null, '', '#calendar'); } catch (e) {} render(true);
+  }
+  function calendarView(wd) {
+    if (!ui.calMonth) ui.calMonth = wd.slice(0, 7);
+    if (!ui.calSel) selectDay(wd);
+    var y = +ui.calMonth.slice(0, 4), mo = +ui.calMonth.slice(5, 7) - 1, first = new Date(y, mo, 1), start = new Date(y, mo, 1 - ((first.getDay() + 6) % 7));
+    var shift = function (n) { var d = new Date(y, mo + n, 1); ui.calMonth = d.getFullYear() + '-' + pad(d.getMonth() + 1); render(true); };
+    var grid = h('div', { class: 'grid' }, ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map(function (x) { return h('div', { class: 'dow' }, x); }));
+    for (var i = 0; i < 42; i++) {
+      (function (cd) {
+        var ds = dateStr(cd), raw = S.days[ds], d = getDay(ds), m = studiedMin(d), target = (raw && raw.target) || targetOf(ds) || 240, frac = Math.min(1, m / target);
+        var changed = d.plan && !hasEntries(d) && !d.active;
+        add(grid, h('button', { class: 'cell' + (cd.getMonth() !== mo ? ' out' : '') + (ds === wd ? ' today' : ''), type: 'button', 'aria-pressed': ds === ui.calSel ? 'true' : 'false',
+          'aria-label': fmtDate(ds, true) + (d.mark ? ', ' + MARKS[d.mark.type] : '') + (m ? ', ' + fmtDur(m) + ' studied' : ''), onclick: function () { selectDay(ds); render(true); } },
+          h('span', { class: 'num' }, cd.getDate()),
+          d.mark ? h('span', { class: 'mk m-' + d.mark.type }, MARKS[d.mark.type] || 'Marked') : null,
+          changed ? h('span', { class: 'chg' }, 'Schedule changed') : null,
+          m > 0 ? h('span', { class: 'fill' }, h('i', { class: frac >= 1 ? 'full' : '', style: 'width:' + Math.round(frac * 100) + '%' })) : null));
+      })(new Date(start.getFullYear(), start.getMonth(), start.getDate() + i));
+    }
+    var cal = h('section', { class: 'panel' },
+      h('div', { class: 'calhead' }, h('span', { class: 'month' }, first.toLocaleDateString(undefined, { month: 'long', year: 'numeric' })),
+        h('div', { class: 'row' }, btn('← Earlier', 'quiet small', function () { shift(-1); }), btn('This month', 'quiet small', function () { ui.calMonth = wd.slice(0, 7); selectDay(wd); render(true); }), btn('Later →', 'quiet small', function () { shift(1); }))),
+      grid, h('p', { class: 'legend' }, h('span', { style: '--k: var(--good)' }, 'Full day studied'), h('span', { style: '--k: var(--accent)' }, 'Part studied')));
+    return h('div', { class: 'cols' }, cal, dayPanel(ui.calSel, wd));
+  }
+  function dayPanel(date, wd) {
+    var d = getDay(date), plan = planOf(date), past = date < wd, p = h('section', { class: 'panel' }, h('h2', null, fmtDate(date, true)));
+    // Mark
+    var sel = h('select', { id: 'mark-type', 'aria-label': 'Mark this day as', value: ui.mark.type, onchange: function (ev) { ui.mark.type = ev.target.value; } },
+      h('option', { value: '' }, 'No mark'), Object.keys(MARKS).map(function (k) { return h('option', { value: k }, MARKS[k]); }));
+    var note = h('input', { type: 'text', id: 'mark-note', class: 'grow', maxlength: '140', placeholder: 'Note, for example: KTS interview at 3 PM', 'aria-label': 'Note for this day', value: ui.mark.note, oninput: function (ev) { ui.mark.note = ev.target.value; } });
+    add(p, [h('div', { class: 'field' }, h('label', { for: 'mark-type' }, 'Mark this day'), h('div', { class: 'formrow' }, sel, note,
+      btn('Save mark', 'small', function () { var t = ui.mark.type, n = ui.mark.note.trim(); if (!t && n) t = 'other'; mutateDay(date, function (x) { x.mark = t ? { type: t, note: n } : null; }); selectDay(date); render(true); }))),
+      d.mark && d.mark.type === 'off' ? h('p', { class: 'hint' }, 'An off day does not break your streak. You can still lock blocks on it.') : null]);
+    // Schedule for the day
+    if (ui.dayEdit && ui.dayEdit.date === date) {
+      var started = plan.filter(function (b) { return d.entries[b.id] || (d.active && d.active.id === b.id); });
+      add(p, [h('h2', null, 'Schedule for this day'), started.length ? h('p', { class: 'hint' }, started.length + ' block(s) already started today are kept as they are.') : null,
+        blockEditor(ui.dayEdit.blocks, 'd'),
+        h('div', { class: 'row' }, btn('Save this day’s schedule', '', function () {
+          var blocks = ui.dayEdit.blocks.map(cleanBlock); ui.dayEdit = null; mutateDay(date, function (x) { x.plan = started.concat(blocks); });
+        }), btn('Cancel', 'quiet', function () { ui.dayEdit = null; render(true); }))]);
+    } else {
+      var custom = !!d.plan && !hasEntries(d) && !d.active;
+      add(p, [h('div', { class: 'calhead' }, h('h2', null, 'Schedule for this day'), custom ? h('span', { class: 'pill open' }, 'Changed for this day') : null),
+        plan.length ? h('ul', { class: 'plain' }, plan.map(function (b) { return h('li', null, h('span', null, b.title, b.kind === 'study' ? [' ', chip(b.track)] : null), h('span', { class: 'mins' }, fmtDur(b.minutes))); })) : h('p', { class: 'muted' }, 'Nothing planned.'),
+        h('p', { class: 'hint' }, fmtDur(plan.filter(isStudy).reduce(function (a, b) { return a + b.minutes; }, 0)) + ' of study' + (past ? '' : ', ' + DOW[parseDate(date).getDay()] + ' schedule' + (custom ? ' with changes' : ''))),
+        past ? null : h('div', { class: 'row' }, btn('Change this day’s schedule', 'quiet small', function () { editDay(date); }, !!d.active),
+          custom ? btn('Use the weekly schedule again', 'quiet small', function () { mutateDay(date, function (x) { x.plan = null; }); }) : null)]);
+    }
+    if (hasEntries(d) || d.recall) add(p, [h('h2', null, 'Log'), d.recall ? h('div', { class: 'recallbox' }, h('span', { class: 'eyebrow' }, 'Recall written that day'), h('p', { class: 'text' }, d.recall.text)) : null, h('div', null, entryList(d, false))]);
+    return p;
+  }
+
+  // ----- Block editor (used for a single day and for the weekly schedule) -----
+  function linksText(links) { return (links || []).map(function (l) { return l[0] + ' | ' + l[1]; }).join('\n'); }
+  function parseLinks(text) {
+    return text.split('\n').map(function (line) {
+      var i = line.lastIndexOf('|'), label = i >= 0 ? line.slice(0, i).trim() : '', url = (i >= 0 ? line.slice(i + 1) : line).trim();
+      if (!/^https:\/\/\S+$/.test(url)) return null;
+      if (!label) { try { label = new URL(url).hostname.replace(/^www\./, ''); } catch (e) { label = url; } }
+      return [label, url];
+    }).filter(Boolean);
+  }
+  function blockEditor(blocks, prefix, onchange) {
+    var touch = function () { if (onchange) onchange(); };
+    var box = h('div', { class: 'editor' });
+    var totals = h('p', { class: 'hint' });
+    var setTotals = function () { totals.textContent = fmtDur(blocks.filter(isStudy).reduce(function (a, b) { return a + (+b.minutes || 0); }, 0)) + ' of study, ' + fmtDur(blocks.reduce(function (a, b) { return a + (+b.minutes || 0); }, 0)) + ' including breaks'; };
+    blocks.forEach(function (b, i) {
+      var id = prefix + '-' + b.id;
+      var move = function (n) { var j = i + n; if (j < 0 || j >= blocks.length) return; blocks.splice(j, 0, blocks.splice(i, 1)[0]); touch(); render(true); };
+      var study = b.kind === 'study';
+      add(box, h('div', { class: 'erow ' + (study ? 't-' + b.track : 'isbreak') },
+        h('div', { class: 'emove' }, h('button', { class: 'btn quiet small', type: 'button', 'aria-label': 'Move ' + b.title + ' up', disabled: i === 0, onclick: function () { move(-1); } }, '↑'),
+          h('button', { class: 'btn quiet small', type: 'button', 'aria-label': 'Move ' + b.title + ' down', disabled: i === blocks.length - 1, onclick: function () { move(1); } }, '↓')),
+        h('div', { class: 'efields' },
+          h('div', { class: 'eline' },
+            h('input', { type: 'text', id: id + '-title', class: 'w-title', maxlength: '120', 'aria-label': 'Block title', value: b.title, oninput: function (ev) { b.title = ev.target.value; touch(); } }),
+            study ? h('select', { id: id + '-track', 'aria-label': 'Track', value: b.track, onchange: function (ev) { b.track = ev.target.value; touch(); render(true); } },
+              Object.keys(TRACKS).filter(function (k) { return k !== 'rest'; }).map(function (k) { return h('option', { value: k }, TRACKS[k]); })) : null,
+            h('input', { type: 'number', id: id + '-min', class: 'w-min', min: '1', max: '600', step: '5', 'aria-label': 'Minutes', value: b.minutes, oninput: function (ev) { b.minutes = Math.max(0, Math.round(+ev.target.value || 0)); setTotals(); touch(); } }),
+            h('span', { class: 'hint', style: 'align-self:center' }, 'min')),
+          study ? h('div', { class: 'eline' }, h('input', { type: 'text', id: id + '-task', class: 'w-full', maxlength: '600', placeholder: 'What exactly to do in this block', 'aria-label': 'What to do', value: b.task, oninput: function (ev) { b.task = ev.target.value; touch(); } })) : null,
+          study ? h('textarea', { id: id + '-links', placeholder: 'Links, one per line:  Label | https://…', 'aria-label': 'Links, one per line', value: linksText(b.links), oninput: function (ev) { b.links = parseLinks(ev.target.value); touch(); } }) : null),
+        h('button', { class: 'btn danger small', type: 'button', 'aria-label': 'Remove ' + b.title, onclick: function () { blocks.splice(i, 1); touch(); render(true); } }, 'Remove')));
+    });
+    if (!blocks.length) add(box, h('p', { class: 'muted' }, 'No blocks. Add one below.'));
+    setTotals();
+    add(box, [h('div', { class: 'row' }, btn('Add study block', 'quiet small', function () { blocks.push(sb_('New block', 'review', 60, '')); touch(); render(true); }),
+      btn('Add break', 'quiet small', function () { blocks.push(bk_(10)); touch(); render(true); })), totals]);
+    return box;
+  }
+
+  // ----- Weekly schedule -----
+  function scheduleView() {
+    if (!ui.week) { ui.week = clone(S.schedule.week); ui.weekDirty = false; }
+    var dirty = function () { ui.weekDirty = true; var sv = $('save-week'), ds = $('discard-week'); if (sv) sv.disabled = false; if (ds) ds.disabled = false; };
+    var order = [1, 2, 3, 4, 5, 6, 0], dow = ui.dow, wd = workDate();
+    var save = function () {
+      var next = cleanSchedule({ week: ui.week }); S.schedule = next; ui.week = clone(next.week); ui.weekDirty = false; ui.importMsg = null;
+      queue(function () { return store().saveSchedule(next); }); render(true);
+    };
+    var file = h('input', { type: 'file', id: 'import-file', accept: '.json,application/json', hidden: true, onchange: function (ev) {
+      var f = ev.target.files && ev.target.files[0]; if (!f) return;
+      f.text().then(function (t) {
+        var parsed = null; try { parsed = cleanSchedule(JSON.parse(t)); } catch (e) {}
+        if (!parsed) ui.importMsg = 'That file is not a Study Lock schedule. Nothing was changed.';
+        else { ui.week = parsed.week; ui.weekDirty = true; ui.importMsg = 'Imported. Check each day, then press Save schedule.'; }
+        render(true);
+      });
+    } });
+    var exportIt = function () {
+      var blob = new Blob([JSON.stringify({ v: 1, week: ui.week }, null, 2)], { type: 'application/json' }), a = h('a', { href: URL.createObjectURL(blob), download: 'study-lock-schedule.json' });
+      document.body.appendChild(a); a.click(); a.remove();
+    };
+    var started = hasEntries(S.days[wd]) || (S.days[wd] && S.days[wd].active);
+    return [h('div', { class: 'top' }, h('div', null, h('h1', null, 'Weekly schedule'), h('p', { class: 'dateline' }, 'These blocks repeat every week. To change one date only, use the Calendar.')),
+        h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', id: 'save-week', disabled: !ui.weekDirty, onclick: save }, 'Save schedule'),
+          h('button', { class: 'btn quiet', type: 'button', id: 'discard-week', disabled: !ui.weekDirty, onclick: function () { ui.week = null; ui.importMsg = null; render(true); } }, 'Discard changes'))),
+      ui.importMsg ? h('p', { class: 'note' }, ui.importMsg) : null,
+      started && dow === parseDate(wd).getDay() ? h('p', { class: 'note' }, 'Today has already started, so changes to ' + DOW[dow] + ' apply from next week. To change the rest of today, use Change today’s schedule.') : null,
+      h('section', { class: 'panel' },
+        h('div', { class: 'daytabs', role: 'group', 'aria-label': 'Day of the week' }, order.map(function (d) {
+          return h('button', { class: 'daytab', type: 'button', 'aria-pressed': d === dow ? 'true' : 'false', onclick: function () { ui.dow = d; render(true); } }, DOW[d]); })),
+        blockEditor(ui.week[dow], 'w' + dow, dirty),
+        h('div', { class: 'row' }, dow >= 1 && dow <= 5 ? btn('Copy ' + DOW[dow] + ' to the other weekdays', 'quiet small', function () {
+          for (var d = 1; d <= 5; d++) if (d !== dow) ui.week[d] = ui.week[dow].map(function (b) { var c = clone(b); c.id = newId(); return c; });
+          ui.weekDirty = true; ui.importMsg = DOW[dow] + ' copied to the other weekdays. Press Save schedule to keep it.'; render(true);
+        }) : null, btn('Import from file…', 'quiet small', function () { file.click(); }), btn('Download a copy', 'quiet small', exportIt), file))];
+  }
+
+  // ----- Resources -----
+  function safeName(n) { return n.normalize('NFKD').replace(/[^A-Za-z0-9._() -]/g, '_').replace(/^\.+/, '').slice(0, 120) || 'file'; }
+  function loadFiles() {
+    if (S.mode !== 'cloud') return;
+    Cloud.listFiles().then(function (f) { S.files = f; S.fileError = null; }, function (e) { S.fileError = (e && e.message) || 'Could not list files'; }).then(function () { render(true); });
+  }
+  function resourcesView() {
+    if (S.mode !== 'cloud') return h('section', { class: 'panel' }, h('h2', null, 'Resources'), h('p', { class: 'muted' }, 'File storage works once the site is connected to Supabase. It is not available in the local preview.'));
+    var input = h('input', { type: 'file', id: 'upload', multiple: true, hidden: true, onchange: async function (ev) {
+      var list = Array.prototype.slice.call(ev.target.files || []); if (!list.length) return;
+      var big = list.filter(function (f) { return f.size > MAX_FILE; });
+      S.fileError = big.length ? 'Too large (over 50 MB), not uploaded: ' + big.map(function (f) { return f.name; }).join(', ') : null;
+      S.fileBusy = true; render(true);
+      for (var i = 0; i < list.length; i++) { if (list[i].size > MAX_FILE) continue; try { await Cloud.upload(list[i], safeName(list[i].name)); } catch (e) { S.fileError = 'Could not upload ' + list[i].name + ': ' + ((e && e.message) || 'error'); } }
+      S.fileBusy = false; loadFiles();
+    } });
+    var p = h('section', { class: 'panel' }, h('div', { class: 'calhead' }, h('h2', null, 'Resources'), btn(S.fileBusy ? 'Uploading…' : 'Upload files…', '', function () { input.click(); }, S.fileBusy)), input,
+      h('p', { class: 'hint' }, 'Private to your account. Up to 50 MB per file. A file with the same name replaces the old one.'),
+      S.fileError ? h('p', { class: 'alert' }, S.fileError) : null);
+    if (!S.files) add(p, h('p', { class: 'muted' }, 'Loading…'));
+    else if (!S.files.length) add(p, h('p', { class: 'muted' }, 'No files yet. Upload notes, PDFs or anything else you study from.'));
+    else add(p, h('ul', { class: 'files' }, S.files.map(function (f) {
+      return h('li', null, h('span', null, h('span', { class: 'fname' }, f.name), ' ', h('span', { class: 'fmeta' }, fmtSize(f.size))),
+        h('span', { class: 'row' }, btn('Open', 'quiet small', function () {
+          var w = window.open('about:blank', '_blank');
+          Cloud.fileUrl(f.name).then(function (u) { if (w) w.location = u; else location.href = u; }, function (e) { if (w) w.close(); S.fileError = 'Could not open ' + f.name + ': ' + ((e && e.message) || 'error'); render(true); });
+        }), ui.confirmDel === f.name ? [btn('Delete permanently', 'danger small', function () { ui.confirmDel = null; Cloud.removeFile(f.name).then(loadFiles, function (e) { S.fileError = (e && e.message) || 'Could not delete'; render(true); }); }), btn('Keep', 'quiet small', function () { ui.confirmDel = null; render(true); })]
+          : btn('Delete', 'quiet small', function () { ui.confirmDel = f.name; render(true); })));
+    })));
+    return p;
+  }
+
+  // ---------- Timer tick ----------
+  function tick() {
+    if (S.screen !== 'app') return;
+    var day = getDay(workDate()), phase = phaseOf(day);
+    if (phase !== lastPhase) { render(true); return; }
+    if (phase === 'running') {
+      var left = day.active.endsAt - now(), total = day.active.endsAt - day.active.startedAt, c = $('clock'), b = $('barfill');
+      if (c) c.textContent = fmtClock(left);
+      if (b) b.style.width = Math.min(100, Math.max(0, 100 * (1 - left / total))).toFixed(2) + '%';
+      document.title = fmtClock(left) + ' · Study Lock';
+    } else document.title = phase === 'ended' ? 'Time is up · Study Lock' : 'Study Lock';
+  }
+
+  // ---------- Sign-in and start-up ----------
+  function signIn() {
+    S.authError = null;
+    sb.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: location.origin + location.pathname } })
+      .then(function (r) { if (r.error) { S.authError = r.error.message; render(true); } });
+  }
+  function signOut() { sb.auth.signOut().then(function () { location.reload(); }, function () { location.reload(); }); }
+
+  async function enter() {
+    try {
+      if (S.mode === 'cloud') {
+        var ok = await sb.rpc('study_is_allowed');
+        if (ok.error) { S.authError = ok.error.message; S.screen = 'broken'; render(true); return; }
+        if (!ok.data) { S.screen = 'denied'; render(true); return; }
+      }
+      await reload();
+    } catch (e) { S.authError = (e && e.message) || 'Could not load your data'; S.screen = 'broken'; render(true); return; }
+    var hash = location.hash.replace('#', ''); ui.view = VIEWS[hash] ? hash : 'today';
+    S.screen = 'app'; if (ui.view === 'resources') loadFiles(); render(true);
+  }
+
+  async function start() {
+    setInterval(tick, 1000);
+    window.addEventListener('hashchange', function () { var v = location.hash.replace('#', ''); if (S.screen === 'app' && VIEWS[v] && v !== ui.view) go(v); });
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden || S.screen !== 'app') return;
+      var editing = ui.dayEdit || ui.weekDirty || /^(TEXTAREA|INPUT|SELECT)$/.test((document.activeElement || {}).tagName || '');
+      if (pending || editing) { render(); return; }
+      reload().then(function () { render(); }, function () {}); // pick up changes made on another device
+    });
+
+    if (!CFG.supabaseUrl || !CFG.supabaseKey) {
+      if (IS_LOCAL) { S.mode = 'local'; S.user = { id: 'local', email: 'local preview' }; await enter(); }
+      else { S.screen = 'setup'; render(true); }
+      return;
+    }
+    if (!window.supabase || !window.supabase.createClient) { S.screen = 'broken'; S.authError = 'The Supabase library did not load. Check your connection and reload.'; render(true); return; }
+    S.mode = 'cloud';
+    var err = /[?#&]error_description=([^&]+)/.exec(location.href);
+    if (err) S.authError = decodeURIComponent(err[1].replace(/\+/g, ' '));
+    sb = window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey);
+    var res = await sb.auth.getSession(), session = res.data && res.data.session;
+    sb.auth.onAuthStateChange(function (event, sess) {
+      // Do not call Supabase from inside this callback; defer the work.
+      if (event === 'SIGNED_IN' && sess && !S.user) setTimeout(function () { S.user = { id: sess.user.id, email: sess.user.email }; enter(); }, 0);
+      if (event === 'SIGNED_OUT' && S.user) setTimeout(function () { location.reload(); }, 0);
+    });
+    if (session) { S.user = { id: session.user.id, email: session.user.email }; await enter(); }
+    else { S.screen = 'signin'; render(true); }
+  }
+  start();
+})();
