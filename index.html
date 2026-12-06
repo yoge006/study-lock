@@ -99,7 +99,7 @@ a { color: var(--accent); text-underline-offset: 2px; }
 .btn.danger { background: transparent; color: var(--bad); border-color: var(--bad); }
 .btn.small { padding: 5px 10px; font-size: 0.88rem; }
 label { font-weight: 600; font-size: 0.9rem; }
-textarea, input[type="text"], input[type="number"], input[type="search"], select { font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); min-width: 0; }
+textarea, input[type="text"], input[type="number"], input[type="search"], input[type="email"], input[type="password"], select { font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); min-width: 0; }
 textarea { width: 100%; min-height: 96px; resize: vertical; }
 .field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 
@@ -213,8 +213,10 @@ details.dayrow .body { padding: 12px 0 2px 2ch; display: flex; flex-direction: c
 .gate { min-height: 100vh; min-height: 100dvh; display: flex; align-items: center; justify-content: center; padding: calc(24px + env(safe-area-inset-top, 0px)) 16px calc(24px + env(safe-area-inset-bottom, 0px)); }
 .card { width: 100%; max-width: 440px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 28px; display: flex; flex-direction: column; gap: 16px; }
 .card ol { margin: 0; padding-left: 1.2em; display: flex; flex-direction: column; gap: 6px; color: var(--muted); }
-.gbtn { display: inline-flex; align-items: center; justify-content: center; gap: 10px; }
-.gbtn svg { width: 18px; height: 18px; background: #fff; border-radius: 3px; padding: 1px; }
+.authform { display: flex; flex-direction: column; gap: 14px; }
+.authform input { width: 100%; }
+.linkbtn { font: inherit; color: var(--accent); background: none; border: 0; padding: 0; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.linkbtn:disabled { opacity: 0.5; cursor: not-allowed; }
 @media (prefers-reduced-motion: no-preference) { .pbar i { transition: width 1s linear; } }
 
 /* Phone: the five views move to a bar at the bottom, within thumb reach. */
@@ -231,9 +233,10 @@ details.dayrow .body { padding: 12px 0 2px 2ch; display: flex; flex-direction: c
 /* Touch screens: controls at least 44px tall, and 16px text in fields so iOS does not zoom the page on focus. */
 @media (pointer: coarse) {
   body { -webkit-tap-highlight-color: transparent; }
-  .btn, .daytab, .bar .out, select, input[type="text"], input[type="number"], input[type="search"] { min-height: 44px; }
+  .btn, .daytab, .bar .out, select, input[type="text"], input[type="number"], input[type="search"], input[type="email"], input[type="password"] { min-height: 44px; }
+  .linkbtn { padding: 10px 0; }
   .btn.small { min-height: 40px; padding: 8px 12px; }
-  textarea, .efields textarea, input[type="text"], input[type="number"], input[type="search"], select { font-size: 16px; }
+  textarea, .efields textarea, input[type="text"], input[type="number"], input[type="search"], input[type="email"], input[type="password"], select { font-size: 16px; }
   details.dayrow summary, .foot label { min-height: 44px; }
   .links a { padding: 8px 0; }
 }

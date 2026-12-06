@@ -1,4 +1,4 @@
-/* Study Lock: block timer, daily log, calendar and schedule editor. Data lives in Supabase behind Google sign-in. */
+/* Study Lock: block timer, daily log, calendar and schedule editor. Data lives in Supabase behind an email and password sign-in. */
 (function () {
   'use strict';
 
@@ -8,9 +8,11 @@
   var STANDALONE = !!((window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true);
   var IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   var installEvt = null;
+  var PASS_MIN = 8;
+  var auth = { mode: 'in', email: '', password: '', busy: false, notice: null }; // sign-in form; kept out of S so the password never enters the render signature
   var BUCKET = 'study-resources', MAX_FILE = 50 * 1024 * 1024;
   var MIN_NOTE = 15, MIN_REASON = 10, MIN_RECALL = 30;
-  var LS_LOCAL = 'studylock.local', LS_DRAFT = 'studylock.draft', LS_CHIME = 'studylock.chime';
+  var LS_LOCAL = 'studylock.local', LS_DRAFT = 'studylock.draft', LS_CHIME = 'studylock.chime', LS_UNSAVED = 'studylock.unsaved';
   var TRACKS = { dsa: 'DSA', infra: 'Inference', design: 'System design', ops: 'Kubernetes', review: 'Review', rest: 'Break' };
   var MARKS = { off: 'Off day', interview: 'Interview', exam: 'Exam or contest', class: 'Class', deadline: 'Deadline', other: 'Marked' };
   var DOW = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -107,7 +109,7 @@
   var S = { screen: 'loading', user: null, mode: null, schedule: null, days: {}, saveError: null, authError: null, files: null, fileError: null, fileBusy: false };
   var ui = { view: 'today', breaking: false, showAll: false, open: {}, calMonth: null, calSel: null, mark: null, dayEdit: null, week: null, weekDirty: false, dow: new Date().getDay(), confirmDel: null, importMsg: null };
   var drafts = { note: '', reason: '', recall: '' };
-  var sb = null, writeChain = Promise.resolve(), pending = 0, audio = null, lastSig = '', lastPhase = '';
+  var sb = null, writeChain = Promise.resolve(), pending = 0, audio = null, chimeAt = 0, lastSig = '', lastPhase = '', lastWd = '', lastToday = '';
 
   function isStudy(b) { return b.kind === 'study'; }
   function hasEntries(d) { return !!(d && d.entries && Object.keys(d.entries).length); }
@@ -118,10 +120,13 @@
   function studiedMin(d) { var m = 0, k; for (k in (d.entries || {})) { var e = d.entries[k]; if (e.kind !== 'study') continue; m += e.status === 'done' ? e.minutes : (e.spentMin || 0); } return m; }
   function doneCount(d) { var n = 0, k; for (k in (d.entries || {})) if (d.entries[k].kind === 'study' && d.entries[k].status === 'done') n++; return n; }
   function hasNotes(d) { var k; for (k in (d.entries || {})) if (d.entries[k].learnt) return true; return false; }
+  // The day being worked on: today, unless a block locked on an earlier day was never closed.
+  // That block is finished first (its note is written), so no locked time is ever dropped.
   function workDate() {
-    var t = todayStr(), y = addDays(t, -1), d = S.days[y], td = S.days[t];
-    if (d && d.active && d.active.endsAt > now() - 12 * 3600000 && !(td && (td.active || hasEntries(td)))) return y;
-    return t;
+    var t = todayStr(), td = S.days[t], open = null, k;
+    if (td && (td.active || hasEntries(td))) return t;
+    for (k in S.days) if (k < t && S.days[k].active && (!open || k > open)) open = k;
+    return open || t;
   }
   function prevDate(before) {
     return Object.keys(S.days).filter(function (k) { if (k >= before) return false; var d = S.days[k], e; for (e in (d.entries || {})) if (d.entries[e].kind === 'study') return true; return false; }).sort().pop() || null;
@@ -172,19 +177,31 @@
     writeChain = writeChain.then(fn).then(function () { S.saveError = null; }, function (e) { S.saveError = (e && (e.message || e.code)) || 'unknown error'; })
       .then(function () { pending--; render(true); });
   }
+  // Days changed on this device that the account has not confirmed yet. They survive a reload and are sent again.
+  function unsaved() { try { var o = JSON.parse(localStorage.getItem(LS_UNSAVED) || 'null'); return o && S.user && o.uid === S.user.id && o.days ? o.days : {}; } catch (e) { return {}; } }
+  function setUnsaved(date, data) {
+    if (S.mode !== 'cloud') return;
+    try { var d = unsaved(); if (data) d[date] = data; else delete d[date];
+      if (Object.keys(d).length) localStorage.setItem(LS_UNSAVED, JSON.stringify({ uid: S.user.id, days: d })); else localStorage.removeItem(LS_UNSAVED); } catch (e) {}
+  }
+  function saveDay(date) { // always sends the newest copy of that day
+    queue(function () { var data = S.days[date]; return store().saveDay(date, data).then(function () { if (S.days[date] === data) setUnsaved(date, null); }); });
+  }
+  function resend() { var u = unsaved(), k; for (k in u) saveDay(k); }
   function mutateDay(date, fn) {
     var d = clone(getDay(date)); fn(d);
     if (!d.plan && (hasEntries(d) || d.active)) d.plan = clone(tmpl(date)); // freeze the plan once the day has started
     var out = {}; ['plan', 'active', 'recall', 'mark'].forEach(function (k) { if (d[k]) out[k] = d[k]; });
     if (hasEntries(d)) out.entries = d.entries;
     out.target = (d.plan || tmpl(date)).filter(isStudy).reduce(function (a, b) { return a + b.minutes; }, 0);
-    S.days[date] = out;
-    queue(function () { return store().saveDay(date, out); });
+    S.days[date] = out; setUnsaved(date, out);
+    saveDay(date);
     render(true);
   }
   async function reload() {
-    var all = await store().loadAll();
+    var all = await store().loadAll(), u = S.mode === 'cloud' ? unsaved() : {}, k;
     S.days = all.days;
+    for (k in u) { S.days[k] = u[k]; saveDay(k); } // this device's unsent changes win and are sent again
     S.schedule = cleanSchedule(all.schedule);
     if (!S.schedule) { S.schedule = defaultSchedule(); }
   }
@@ -224,7 +241,7 @@
   function scheduleChime(seconds) {
     stopChime(); if (!chimeOn()) return;
     try {
-      var AC = window.AudioContext || window.webkitAudioContext; if (!AC) return; audio = new AC();
+      var AC = window.AudioContext || window.webkitAudioContext; if (!AC) return; audio = new AC(); chimeAt = audio.currentTime + seconds;
       [0, 0.45, 0.9].forEach(function (off) {
         var o = audio.createOscillator(), g = audio.createGain(), t0 = audio.currentTime + seconds + off;
         o.type = 'sine'; o.frequency.value = 880;
@@ -234,6 +251,13 @@
     } catch (e) { audio = null; }
   }
   function stopChime() { try { if (audio) audio.close(); } catch (e) {} audio = null; }
+  // Called when the clock reaches zero. If the chime booked at the Lock click is gone (page reloaded) or its
+  // audio clock was paused in the background, ring now. Browsers may still refuse sound without a tap on the page.
+  function ringIfSilent() {
+    if (!chimeOn()) return;
+    if (audio && audio.state === 'running' && audio.currentTime >= chimeAt - 1) return;
+    scheduleChime(0); try { if (audio && audio.state === 'suspended') audio.resume(); } catch (e) {}
+  }
 
   // ---------- Render ----------
   function go(view) { ui.view = view; try { history.replaceState(null, '', '#' + view); } catch (e) {} if (view === 'resources') loadFiles(); render(true); window.scrollTo(0, 0); }
@@ -242,7 +266,7 @@
     var wd = S.screen === 'app' ? workDate() : '', phase = S.screen === 'app' ? phaseOf(getDay(wd)) : '';
     var sig = JSON.stringify([S, ui, wd, phase, pending]);
     if (!force && sig === lastSig) return;
-    lastSig = sig; lastPhase = phase;
+    lastSig = sig; lastPhase = phase; lastWd = wd; lastToday = todayStr();
     var root = $('root'), act = document.activeElement, focusId = act && act.id, selS = null, selE = null;
     if (focusId && (act.tagName === 'TEXTAREA' || (act.tagName === 'INPUT' && act.type === 'text'))) { try { selS = act.selectionStart; selE = act.selectionEnd; } catch (e) {} }
     root.textContent = '';
@@ -258,15 +282,12 @@
     if (S.screen === 'loading') add(card, h('p', { class: 'muted' }, 'Loading…'));
     else if (S.screen === 'setup') add(card, [
       h('p', null, 'This site is not connected to its database yet.'),
-      h('ol', null, h('li', null, 'Create a Supabase project and run setup.sql in its SQL Editor.'), h('li', null, 'Turn on Google sign-in for the project.'),
+      h('ol', null, h('li', null, 'Create a Supabase project and run setup.sql in its SQL Editor.'), h('li', null, 'Keep the Email sign-in provider switched on for the project.'),
         h('li', null, 'Put the project URL and publishable key in config.js, then push.')),
       h('p', { class: 'muted' }, 'The full steps are in SETUP.md next to the site folder on your Mac.')]);
-    else if (S.screen === 'signin') add(card, [
-      h('p', { class: 'muted' }, 'Sign in with the Google account this site was set up for.'),
-      h('button', { class: 'btn gbtn', type: 'button', onclick: signIn }, googleMark(), 'Sign in with Google'),
-      S.authError ? h('p', { class: 'alert' }, S.authError) : null, installView() ? h('p', { class: 'muted' }, installView()) : null]);
+    else if (S.screen === 'signin') add(card, authForm());
     else if (S.screen === 'denied') add(card, [
-      h('p', null, 'This Google account is not on the allowed list for this site.'),
+      h('p', null, 'This account is not on the allowed list for this site.'),
       h('p', { class: 'muted' }, 'Signed in as ' + ((S.user && S.user.email) || 'an unknown account') + '. If this is your account, add its address to the study_allowed table in Supabase.'),
       btn('Sign out', 'quiet', signOut)]);
     else if (S.screen === 'broken' && navigator.onLine === false) add(card, [
@@ -280,16 +301,56 @@
       h('div', { class: 'row' }, btn('Try again', '', function () { location.reload(); }), btn('Sign out', 'quiet', signOut))]);
     return h('div', { class: 'gate' }, card);
   }
-  function googleMark() {
-    var ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg'); svg.setAttribute('viewBox', '0 0 48 48'); svg.setAttribute('aria-hidden', 'true');
-    [['#EA4335', 'M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z'],
-     ['#4285F4', 'M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z'],
-     ['#FBBC05', 'M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z'],
-     ['#34A853', 'M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z']
-    ].forEach(function (p) { var e = document.createElementNS(ns, 'path'); e.setAttribute('fill', p[0]); e.setAttribute('d', p[1]); svg.appendChild(e); });
-    return svg;
+  function authForm() {
+    var up = auth.mode === 'up', hint = installView();
+    return h('form', { class: 'authform', novalidate: true, onsubmit: submitAuth },
+      h('p', { class: 'muted' }, up ? 'Create an account with your email and a password.' : 'Sign in with your email and password.'),
+      h('div', { class: 'field' }, h('label', { for: 'auth-email' }, 'Email'),
+        h('input', { id: 'auth-email', type: 'email', name: 'email', autocomplete: 'username', inputmode: 'email', autocapitalize: 'none', spellcheck: 'false', value: auth.email, oninput: function (ev) { auth.email = ev.target.value; } })),
+      h('div', { class: 'field' }, h('label', { for: 'auth-pass' }, 'Password'),
+        h('input', { id: 'auth-pass', type: 'password', name: 'password', autocomplete: up ? 'new-password' : 'current-password', value: auth.password, oninput: function (ev) { auth.password = ev.target.value; } }),
+        up ? h('span', { class: 'hint' }, 'At least ' + PASS_MIN + ' characters.') : null),
+      S.authError ? h('p', { class: 'alert', role: 'alert' }, S.authError) : null,
+      auth.notice ? h('p', { class: 'note', role: 'status' }, auth.notice) : null,
+      h('button', { class: 'btn', type: 'submit', disabled: auth.busy }, auth.busy ? 'Please wait…' : (up ? 'Create account' : 'Sign in')),
+      h('p', { class: 'muted' }, up ? 'Already have an account? ' : 'New here? ',
+        h('button', { class: 'linkbtn', type: 'button', disabled: auth.busy, onclick: function () { auth.mode = up ? 'in' : 'up'; auth.notice = null; S.authError = null; render(true); } }, up ? 'Sign in' : 'Create an account')),
+      hint ? h('p', { class: 'muted' }, hint) : null);
   }
-
+  function authMessage(err) {
+    var m = (err && err.message) || '';
+    if (/invalid login credentials/i.test(m)) return 'Wrong email or password.';
+    if (/email not confirmed/i.test(m)) return 'Confirm your email first: open the link in the confirmation email, then sign in.';
+    if (/already registered/i.test(m)) return 'This email already has an account. Sign in instead.';
+    if ((err && err.status === 429) || /rate limit/i.test(m)) return 'Too many attempts. Wait a few minutes and try again.';
+    if (/signups? (are )?(not allowed|disabled)/i.test(m)) return 'Creating accounts is switched off for this site.';
+    return m || 'Something went wrong. Try again.';
+  }
+  function submitAuth(ev) {
+    ev.preventDefault();
+    if (auth.busy) return;
+    var up = auth.mode === 'up', email = auth.email.trim(), pw = auth.password;
+    S.authError = null; auth.notice = null;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) S.authError = 'Enter a valid email address.';
+    else if (!pw) S.authError = 'Enter your password.';
+    else if (up && pw.length < PASS_MIN) S.authError = 'Choose a password of at least ' + PASS_MIN + ' characters.';
+    if (S.authError) { render(true); return; }
+    auth.busy = true; render(true);
+    var call = up ? sb.auth.signUp({ email: email, password: pw, options: { emailRedirectTo: location.origin + location.pathname } })
+                  : sb.auth.signInWithPassword({ email: email, password: pw });
+    call.then(function (r) {
+      if (r.error) { auth.busy = false; S.authError = authMessage(r.error); render(true); return; }
+      auth.password = '';
+      if (r.data && r.data.session) return; // signed in: the auth listener in start() loads the app
+      auth.busy = false; auth.mode = 'in';
+      var u = r.data && r.data.user;
+      if (u && u.identities && u.identities.length === 0) S.authError = 'This email already has an account. Sign in instead.';
+      else auth.notice = 'Account created. Open the confirmation email sent to ' + email + ', then come back here and sign in.';
+      render(true);
+    }, function (e) {
+      auth.busy = false; S.authError = navigator.onLine === false ? 'You are offline. Connect and try again.' : ((e && e.message) || 'Could not reach the server.'); render(true);
+    });
+  }
   function barView() {
     return h('header', { class: 'bar' }, h('span', { class: 'brand' }, 'Study Lock'),
       h('nav', { 'aria-label': 'Views' }, Object.keys(VIEWS).map(function (v) {
@@ -298,7 +359,7 @@
       S.mode === 'cloud' ? h('button', { class: 'out', type: 'button', onclick: signOut }, 'Sign out') : null);
   }
   function alertView() {
-    if (S.saveError) return h('p', { class: 'alert' }, 'The last change was not saved (' + S.saveError + '). It is still on this page. Check your connection, then make the change again.');
+    if (S.saveError) return h('p', { class: 'alert' }, 'The last change has not reached your account yet (' + S.saveError + '). Changes to your day are kept on this device and sent again when the connection is back. A weekly schedule change needs saving again.');
     if (S.mode === 'local') return h('p', { class: 'note' }, 'Local preview: nothing is sent to a database, and data stays in this browser.');
     return null;
   }
@@ -322,7 +383,7 @@
     var day = getDay(wd), plan = planOf(wd), pd = prevDate(wd), prev = pd ? getDay(pd) : null;
     var stat = function (l, v) { return h('div', null, h('dt', null, l), h('dd', null, v)); }, n = streak(wd);
     var top = h('div', { class: 'top' },
-      h('div', null, h('h1', null, fmtDate(wd, true)), h('p', { class: 'dateline' }, day.mark ? [markChip(day.mark), day.mark.note ? ' ' + day.mark.note : null] : (wd !== todayStr() ? 'Continuing a block locked before midnight' : 'Four hours, in order.'))),
+      h('div', null, h('h1', null, fmtDate(wd, true)), h('p', { class: 'dateline' }, day.mark ? [markChip(day.mark), day.mark.note ? ' ' + day.mark.note : null] : (wd !== todayStr() ? (phaseOf(day) === 'running' ? 'Continuing a block locked before midnight' : 'A block locked on this day is still open. Close it to move on to today.') : 'Four hours, in order.'))),
       h('dl', { class: 'stats' }, stat('Studied today', fmtDur(studiedMin(day)) + ' of ' + fmtDur(targetOf(wd))), stat('Blocks closed', doneCount(day) + ' of ' + plan.filter(isStudy).length), stat('Streak', n + (n === 1 ? ' day' : ' days'))));
     return [top, nowPanel(day, plan, wd, pd, prev), h('div', { class: 'cols' }, todayPanel(day, plan, wd), h('div', { style: 'display:flex;flex-direction:column;gap:22px;min-width:0' }, prevPanel(day, pd, prev, wd), upcomingPanel(wd)))];
   }
@@ -636,8 +697,9 @@
   // ---------- Timer tick ----------
   function tick() {
     if (S.screen !== 'app') return;
-    var day = getDay(workDate()), phase = phaseOf(day);
-    if (phase !== lastPhase) { render(true); return; }
+    var wd = workDate(), day = getDay(wd), phase = phaseOf(day);
+    if (lastPhase === 'running' && phase === 'ended' && wd === lastWd) ringIfSilent();
+    if (phase !== lastPhase || wd !== lastWd || todayStr() !== lastToday) { render(true); return; }
     if (phase === 'running') {
       var left = day.active.endsAt - now(), total = day.active.endsAt - day.active.startedAt, c = $('clock'), b = $('barfill');
       if (c) c.textContent = fmtClock(left);
@@ -647,11 +709,6 @@
   }
 
   // ---------- Sign-in and start-up ----------
-  function signIn() {
-    S.authError = null;
-    sb.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: location.origin + location.pathname } })
-      .then(function (r) { if (r.error) { S.authError = r.error.message; render(true); } });
-  }
   function signOut() { sb.auth.signOut().then(function () { location.reload(); }, function () { location.reload(); }); }
 
   async function enter() {
@@ -672,7 +729,7 @@
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || IS_LOCAL)) navigator.serviceWorker.register('sw.js').catch(function () {});
     window.addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); installEvt = e; render(true); });
     window.addEventListener('appinstalled', function () { installEvt = null; STANDALONE = true; render(true); });
-    window.addEventListener('online', function () { if (S.screen === 'broken') location.reload(); });
+    window.addEventListener('online', function () { if (S.screen === 'broken') location.reload(); else if (S.screen === 'app' && S.mode === 'cloud') resend(); });
     window.addEventListener('hashchange', function () { var v = location.hash.replace('#', ''); if (S.screen === 'app' && VIEWS[v] && v !== ui.view) go(v); });
     document.addEventListener('visibilitychange', function () {
       if (document.hidden || S.screen !== 'app') return;
