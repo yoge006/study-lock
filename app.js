@@ -175,7 +175,7 @@
   var S = { screen: 'loading', user: null, mode: null, schedule: null, days: {}, library: { folders: [], links: [], notes: [] }, fresh: false, saveError: null, authError: null, files: null, fileError: null, fileBusy: false };
   var ui = { view: 'today', breaking: false, showAll: false, open: {}, calMonth: null, calSel: null, mark: null, dayEdit: null, week: null, subs: null, starts: null, setup: null, weekDirty: false, startEdit: false, startNew: null, later: null, note: null, autoSkip: {}, autoReplan: false, autoMsg: null, busy: null, busyMsg: null, busyErr: null, dow: new Date().getDay(), confirmDel: null, importMsg: null, lib: { folder: null, form: null, a: '', b: '', msg: null, err: null } };
   var drafts = { note: '', reason: '', recall: '' };
-  var sb = null, writeChain = Promise.resolve(), pending = 0, audio = null, chimeAt = 0, lastSig = '', lastPhase = '', lastWd = '', lastToday = '', lastTimes = '', shownErr = null, notesDirty = false, noteTimer = null;
+  var sb = null, writeChain = Promise.resolve(), pending = 0, audio = null, chimeAt = 0, lastSig = '', lastPhase = '', lastWd = '', lastToday = '', lastTimes = '', shownErr = null, buildTag = null, newBuild = false, notesDirty = false, noteTimer = null;
 
   function isStudy(b) { return b.kind === 'study'; }
   function hasEntries(d) { return !!(d && d.entries && Object.keys(d.entries).length); }
@@ -580,8 +580,18 @@
       h('span', { class: 'who' }, S.mode === 'cloud' ? S.user.email : 'Local preview'),
       S.mode === 'cloud' ? h('button', { class: 'out', type: 'button', onclick: signOut }, 'Sign out') : null);
   }
+  // A page left open keeps running the code it loaded. Compare app.js on the server with the copy seen at start.
+  function checkBuild() {
+    if (IS_LOCAL || !window.fetch || newBuild) return;
+    fetch('app.js', { method: 'HEAD', cache: 'no-store' }).then(function (r) {
+      var t = r.ok && (r.headers.get('etag') || r.headers.get('last-modified')); if (!t) return;
+      if (buildTag === null) buildTag = t; else if (t !== buildTag) { newBuild = true; render(true); }
+    }).catch(function () {});
+  }
   function alertView() {
     if (S.saveError) return h('p', { class: 'alert' }, 'The last change has not reached your account yet (' + S.saveError + '). Changes to your day and your notepad are kept on this device and sent again when the connection is back. A weekly schedule change needs saving again.');
+    if (newBuild) return h('p', { class: 'note', role: 'status' }, 'A new version of Study Lock is out. ',
+      h('button', { class: 'linkbtn', type: 'button', onclick: function () { flushNotes(); location.reload(); } }, 'Reload to get it'), pending ? ' (wait until “Saving…” is done)' : '');
     if (S.mode === 'local') return h('p', { class: 'note' }, 'Local preview: nothing is sent to a database, and data stays in this browser.');
     return null;
   }
@@ -1644,6 +1654,7 @@
 
   async function start() {
     setInterval(tick, 1000);
+    checkBuild(); setInterval(checkBuild, 10 * 60000); // notice a newer app.js on the server
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || IS_LOCAL)) navigator.serviceWorker.register('sw.js').catch(function () {});
     window.addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); installEvt = e; render(true); });
     window.addEventListener('appinstalled', function () { installEvt = null; STANDALONE = true; render(true); });
@@ -1653,6 +1664,7 @@
     document.addEventListener('visibilitychange', function () {
       if (S.screen !== 'app') return;
       if (document.hidden) { flushNotes(); return; }
+      checkBuild();
       var editing = ui.dayEdit || ui.weekDirty || notesDirty || /^(TEXTAREA|INPUT|SELECT)$/.test((document.activeElement || {}).tagName || '');
       if (pending || editing) { render(); return; }
       reload().then(function () { render(); }, function () {}); // pick up changes made on another device

@@ -25,7 +25,9 @@ self.addEventListener('activate', function (event) {
 function ownFile(req, url) {
   var page = req.mode === 'navigate';
   return caches.open(SHELL).then(function (cache) {
-    return fetch(req).then(function (res) {
+    // Files other than the page skip the browser's 10-minute copy (GitHub Pages sends max-age=600), so a new app.js
+    // is picked up on the next load. 'no-cache' still lets an unchanged file come back as a short 304.
+    return fetch(req, page ? undefined : { cache: 'no-cache' }).then(function (res) {
       // A page load is always stored under the plain start address, so sign-in codes in the URL are never kept.
       if (res && res.ok) { if (page) cache.put('./', res.clone()); else if (!url.search) cache.put(req, res.clone()); }
       return res;
