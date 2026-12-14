@@ -140,8 +140,10 @@
     var mins = Math.round(+(b && b.minutes)); if (!(mins >= 1)) mins = 30; if (mins > 600) mins = 600;
     var links = Array.isArray(b && b.links) ? b.links.filter(function (l) { return Array.isArray(l) && /^https:\/\//.test(String(l[1])); }).slice(0, 12)
       .map(function (l) { return [String(l[0] || l[1]).slice(0, 80), String(l[1]).slice(0, 500)]; }) : [];
-    return { id: (b && typeof b.id === 'string' && b.id) || newId(), kind: kind, track: kind === 'break' ? 'rest' : (subs.some(function (x) { return x.id === b.track; }) ? b.track : subs[0].id),
+    var out = { id: (b && typeof b.id === 'string' && b.id) || newId(), kind: kind, track: kind === 'break' ? 'rest' : (subs.some(function (x) { return x.id === b.track; }) ? b.track : subs[0].id),
       title: String((b && b.title) || (kind === 'break' ? 'Break' : 'Untitled block')).slice(0, 120), minutes: mins, task: String((b && b.task) || '').slice(0, 600), links: links };
+    if (b && TIME_RE.test(String(b.at))) out.at = b.at; // a block pushed to a later time on one day starts no earlier than this
+    return out;
   }
   function cleanSchedule(raw) {
     if (!raw || typeof raw !== 'object' || !raw.week) return null;
@@ -171,7 +173,7 @@
 
   // ---------- State ----------
   var S = { screen: 'loading', user: null, mode: null, schedule: null, days: {}, library: { folders: [], links: [], notes: [] }, fresh: false, saveError: null, authError: null, files: null, fileError: null, fileBusy: false };
-  var ui = { view: 'today', breaking: false, showAll: false, open: {}, calMonth: null, calSel: null, mark: null, dayEdit: null, week: null, subs: null, starts: null, setup: null, weekDirty: false, startEdit: false, startNew: null, note: null, autoSkip: {}, autoReplan: false, autoMsg: null, busy: null, busyMsg: null, busyErr: null, dow: new Date().getDay(), confirmDel: null, importMsg: null, lib: { folder: null, form: null, a: '', b: '', msg: null, err: null } };
+  var ui = { view: 'today', breaking: false, showAll: false, open: {}, calMonth: null, calSel: null, mark: null, dayEdit: null, week: null, subs: null, starts: null, setup: null, weekDirty: false, startEdit: false, startNew: null, later: null, note: null, autoSkip: {}, autoReplan: false, autoMsg: null, busy: null, busyMsg: null, busyErr: null, dow: new Date().getDay(), confirmDel: null, importMsg: null, lib: { folder: null, form: null, a: '', b: '', msg: null, err: null } };
   var drafts = { note: '', reason: '', recall: '' };
   var sb = null, writeChain = Promise.resolve(), pending = 0, audio = null, chimeAt = 0, lastSig = '', lastPhase = '', lastWd = '', lastToday = '', lastTimes = '', shownErr = null, notesDirty = false, noteTimer = null;
 
@@ -221,10 +223,12 @@
   function busyOf(date) { return busyOn(parseDate(date).getDay()); }
   // Lay blocks out from a start time, in minutes from midnight. A block that would run into the busy hours starts after
   // them instead; a break that lands there is dropped (gap). The first block after the busy hours is flagged (office).
+  // A block pushed to a later time (b.at) waits until then, and the blocks after it follow it.
   function flow(start, blocks, bz) {
     var c = hmMin(start), bf = bz ? hmMin(bz.from) : 0, bt = bz ? hmMin(bz.to) : 0, jumped = false;
     return blocks.map(function (b) {
       var w;
+      if (TIME_RE.test(String(b.at)) && hmMin(b.at) > c) c = hmMin(b.at);
       if (bz && c < bt && c + b.minutes > bf) { c = bt; w = b.kind === 'break' ? { from: c, to: c, gap: true } : { from: c, to: c + b.minutes }; if (!jumped) { w.office = true; jumped = true; } }
       else w = { from: c, to: c + b.minutes };
       c = w.to; return w;
@@ -377,6 +381,15 @@
     var copies = blocks.map(function (b) { var c = clone(b); c.id = newId(); return c; });
     mutateDay(to, function (d) { d.plan = clone(planOf(to)).concat(copies).slice(0, 40); });
     mutateDay(wd, function (d) { blocks.forEach(function (b) { d.entries[b.id] = closedEntry(b, 'moved'); d.entries[b.id].movedTo = to; }); });
+  }
+  // Push a block to a later time today ('HH:MM'), or back to its planned place (null). The blocks after it move with it.
+  function nowMin(date) { return Math.ceil((now() - parseDate(date).getTime()) / 300000) * 5; } // minutes from midnight, rounded up to 5
+  function pushBlock(block, at) {
+    var wd = workDate(); ui.later = null;
+    mutateDay(wd, function (d) {
+      d.plan = clone(planOf(wd));
+      d.plan.forEach(function (b) { if (b.id !== block.id) return; if (at) b.at = at; else delete b.at; });
+    });
   }
   function setStart(wd, v, days) { // days: the weekdays to set it for, or null for this one date
     if (!TIME_RE.test(String(v))) return;
@@ -632,6 +645,35 @@
       h('div', { class: 'links' }, links.slice(0, 24).map(function (l) { return h('a', { href: l.url, target: '_blank', rel: 'noopener noreferrer' }, l.title); })));
   }
 
+  // Push the next block: by an hour, or to a time picked here. Only for today, once blocks have clock times.
+  function laterRow(b, w, wd) {
+    if (!w || wd !== todayStr()) return null;
+    var hm = function (m) { return pad(Math.floor(m / 60)) + ':' + pad(m % 60); }, fits = function (m) { return m + b.minutes <= 1440; };
+    var from = Math.round((w.from - parseDate(wd).getTime()) / 60000), hour = Math.max(from + 60, nowMin(wd));
+    var L = ui.later && ui.later.id === b.id ? ui.later : null;
+    if (!L) return h('div', { class: 'row' }, h('span', { class: 'count' }, 'Want to do it later today?'),
+      btn(fits(hour) ? 'Push 1 hour (to ' + fmtHM(hm(hour)) + ')' : 'Push 1 hour', 'quiet small', function () { pushBlock(b, hm(hour)); }, !fits(hour)),
+      btn('Pick a later time', 'quiet small', function () { ui.later = { id: b.id, v: hm(fits(hour) ? hour : Math.min(from, 1435)), err: null }; render(true); }),
+      b.at ? btn('Back to planned time', 'quiet small', function () { pushBlock(b, null); }) : null);
+    return h('div', null,
+      h('div', { class: 'formrow' },
+        h('div', { class: 'field' }, h('label', { for: 'later-at' }, 'New start time'), timePick('later-at', L.v, function (v) { L.v = v; })),
+        btn('Move it there', 'small', function () {
+          var m = hmMin(L.v);
+          if (m < nowMin(wd)) L.err = 'Pick a time later than now. To do it on another day, use Move to tomorrow.';
+          else if (!fits(m)) L.err = 'A ' + fmtDur(b.minutes) + ' block starting then would run past midnight. Pick an earlier time, or move it to tomorrow.';
+          else { pushBlock(b, L.v); return; }
+          render(true);
+        }),
+        btn('Cancel', 'quiet small', function () { ui.later = null; render(true); })),
+      L.err ? h('p', { class: 'alert', role: 'alert' }, L.err) : h('p', { class: 'hint' }, 'The blocks after it move later too. Office hours are still kept free.'));
+  }
+  function pastStop(wd, win) { // a warning when pushed blocks now run past the stop-studying time
+    var late = S.schedule.late, end = 0; if (!late || !win) return '';
+    planOf(wd).forEach(function (b) { var x = win[b.id]; if (b.kind === 'study' && x && !x.gap && x.to > end) end = x.to; });
+    return end > parseDate(wd).getTime() + hmMin(late) * 60000 ? ' Your last block now ends at ' + fmtTime(end) + ', after your stop time of ' + fmtHM(late) + '.' : '';
+  }
+
   function nowPanel(day, plan, wd, pd, prev) {
     var n = h('section', { class: 'panel now' }), phase = phaseOf(day);
     var block = day.active && plan.filter(function (b) { return b.id === day.active.id; })[0];
@@ -692,9 +734,11 @@
     }
     var w = win && win[next.id], late = !!w && now() > w.from;
     add(n, [h('p', { class: 'eyebrow' }, late ? 'Late' : 'Next', chip(next.track)), h('h3', null, next.title),
-      w ? h('p', { class: 'sub' }, 'Planned for ' + fmtTime(w.from) + ' to ' + fmtTime(w.to) + '.' + (late ? ' It should have started already. If it is not locked by ' + fmtTime(w.to) + ', it is marked missed.' : '')) : null,
+      w ? h('p', { class: 'sub' }, 'Planned for ' + fmtTime(w.from) + ' to ' + fmtTime(w.to) + '.' + (late ? ' It should have started already. If it is not locked by ' + fmtTime(w.to) + ', it is marked missed.' : '')
+        + (next.at ? ' You pushed it to this time, and the blocks after it moved later too.' + pastStop(wd, win) : '')) : null,
       next.task ? h('p', { class: 'task' }, next.task) : null, linkList(next.links),
       h('div', { class: 'row' }, btn('Lock ' + fmtDur(next.minutes), '', function () { startBlock(next); }), h('span', { class: 'count' }, 'Once locked, the timer cannot be paused and blocks cannot be reordered.')),
+      laterRow(next, w, wd),
       h('div', { class: 'row' }, h('span', { class: 'count' }, 'Cannot do this block today?'), btn('Move to tomorrow', 'quiet small', function () { moveBlocks([next]); }), btn('Mark as missed', 'quiet small', function () { markMissed(next); })),
       missed.length ? h('p', { class: 'sub' }, (missed.length === 1 ? '1 earlier block was' : missed.length + ' earlier blocks were') + ' missed today. In the list below you can do one now or move it to tomorrow.') : null]);
     return n;
