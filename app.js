@@ -173,7 +173,7 @@
 
   // ---------- State ----------
   var S = { screen: 'loading', user: null, mode: null, schedule: null, days: {}, library: { folders: [], links: [], notes: [] }, fresh: false, saveError: null, authError: null, files: null, fileError: null, fileBusy: false };
-  var ui = { view: 'today', breaking: false, showAll: false, open: {}, calMonth: null, calSel: null, mark: null, dayEdit: null, week: null, subs: null, starts: null, setup: null, weekDirty: false, startEdit: false, startNew: null, later: null, note: null, autoSkip: {}, autoReplan: false, autoMsg: null, busy: null, busyMsg: null, busyErr: null, dow: new Date().getDay(), confirmDel: null, importMsg: null, lib: { folder: null, form: null, a: '', b: '', msg: null, err: null } };
+  var ui = { view: 'today', breaking: false, showAll: false, open: {}, calMonth: null, calSel: null, mark: null, dayEdit: null, week: null, subs: null, starts: null, setup: null, weekDirty: false, startEdit: false, startNew: null, later: null, extra: null, extraDel: null, note: null, autoSkip: {}, autoReplan: false, autoMsg: null, busy: null, busyMsg: null, busyErr: null, dow: new Date().getDay(), confirmDel: null, importMsg: null, lib: { folder: null, form: null, a: '', b: '', msg: null, err: null } };
   var drafts = { note: '', reason: '', recall: '' };
   var sb = null, writeChain = Promise.resolve(), pending = 0, audio = null, chimeAt = 0, lastSig = '', lastPhase = '', lastWd = '', lastToday = '', lastTimes = '', shownErr = null, buildTag = null, newBuild = false, notesDirty = false, noteTimer = null;
 
@@ -610,13 +610,67 @@
   function setCount(el, len, min) { el.textContent = len >= min ? 'Ready to save' : (min - len) + ' more characters needed'; }
   function noteField(id, labelText, placeholder, value, oninput) { return h('div', { class: 'field' }, h('label', { for: id }, labelText), h('textarea', { id: id, placeholder: placeholder, value: value, oninput: oninput })); }
 
+  // ----- Extra study: something studied outside the plan, logged by hand -----
+  // Saved as a closed study entry marked adhoc. It adds to the time studied, the subject totals, the streak and the
+  // next day's recall, but is not a planned block: it never changes the plan, its clock times or the missed count.
+  var EXTRA_MINS = [15, 30, 45, 60, 90, 120, 150, 180, 240];
+  function extrasOf(d) { var en = d.entries || {}; return Object.keys(en).filter(function (k) { return en[k].adhoc; }).sort(function (a, b) { return (en[a].endedAt || 0) - (en[b].endedAt || 0); }); }
+  function openExtra(date) {
+    ui.extra = { date: date, title: '', track: subjects()[0].id, minutes: 30, learnt: '', err: null }; ui.extraDel = null; render(true);
+    var el = $('extra-title'); if (el) el.focus();
+  }
+  function saveExtra() {
+    var x = ui.extra; if (!x) return;
+    var title = x.title.trim();
+    if (!title) { x.err = 'Write what you studied.'; render(true); var el = $('extra-title'); if (el) el.focus(); return; }
+    var sub = subjOf(x.track) && x.track !== 'other' ? subjOf(x.track) : null;
+    var e = { kind: 'study', track: sub ? x.track : 'other', subject: sub ? sub.name : 'Other', title: title.slice(0, 120), minutes: x.minutes, status: 'done', adhoc: true, learnt: x.learnt.trim(), endedAt: now() };
+    ui.extra = null; mutateDay(x.date, function (d) { d.entries['x' + newId()] = e; });
+  }
+  function removeCtl(date, k) {
+    if (ui.extraDel !== k) return h('div', { class: 'rowact' }, btn('Remove', 'quiet small', function () { ui.extraDel = k; render(true); }));
+    return h('div', { class: 'rowact' }, h('span', { class: 'count' }, 'Remove this entry from the log?'),
+      btn('Remove', 'danger small', function () { ui.extraDel = null; mutateDay(date, function (d) { delete d.entries[k]; }); }),
+      btn('Keep it', 'quiet small', function () { ui.extraDel = null; render(true); }));
+  }
+  function extraForm(date) {
+    var x = ui.extra;
+    return h('div', { class: 'extraform' },
+      h('div', { class: 'formrow' },
+        h('div', { class: 'field grow' }, h('label', { for: 'extra-title' }, 'What did you study?'),
+          h('input', { type: 'text', id: 'extra-title', maxlength: '120', placeholder: 'For example: a blog post on KV-cache paging', value: x.title, oninput: function (ev) { x.title = ev.target.value; } })),
+        h('div', { class: 'field' }, h('label', { for: 'extra-track' }, 'Subject'),
+          h('select', { id: 'extra-track', value: x.track, onchange: function (ev) { x.track = ev.target.value; } },
+            subjects().map(function (s) { return h('option', { value: s.id }, s.name); }), h('option', { value: 'other' }, 'Something else'))),
+        h('div', { class: 'field' }, h('label', { for: 'extra-mins' }, 'Time spent'),
+          h('select', { id: 'extra-mins', value: String(x.minutes), onchange: function (ev) { x.minutes = +ev.target.value; } },
+            EXTRA_MINS.map(function (m) { return h('option', { value: String(m) }, fmtDur(m)); })))),
+      noteField('extra-learnt', 'What I learnt (optional)', 'The key idea, and anything you got wrong.', x.learnt, function (ev) { x.learnt = ev.target.value; }),
+      x.err ? h('p', { class: 'alert', role: 'alert' }, x.err) : null,
+      h('div', { class: 'row' }, btn(date === todayStr() ? 'Add to today’s log' : 'Add to the log of ' + fmtDate(date), '', saveExtra),
+        btn('Cancel', 'quiet', function () { ui.extra = null; render(true); })));
+  }
+  function extraPanel(day, date, withRows) { // withRows: list the extra entries here (the Calendar lists them under Log)
+    var keys = withRows ? extrasOf(day) : [], open = ui.extra && ui.extra.date === date;
+    var rows = keys.length ? h('ul', { class: 'blocks' }, keys.map(function (k) {
+      var e = day.entries[k], li = h('li', null, h('span', { class: 'when' }, fmtDur(e.minutes)),
+        h('span', null, h('span', { class: 'name' }, e.title), ' ', chip(e.track, e.subject)), h('span', { class: 'pill done' }, 'Extra'));
+      if (e.learnt) add(li, h('p', { class: 'note' }, e.learnt));
+      add(li, removeCtl(date, k)); return li;
+    })) : null;
+    return h('div', { class: 'extra' },
+      h('div', { class: 'calhead' }, h('h2', null, 'Extra study'), open ? null : btn('Log extra study', 'quiet small', function () { openExtra(date); })),
+      open ? extraForm(date) : (keys.length ? null : h('p', { class: 'hint' }, 'Studied something that was not in the plan' + (date === todayStr() ? ' today' : ' that day') + '? Log it here. It adds to your study time and shows in the log, and your planned blocks stay as they are.')),
+      rows);
+  }
+
   // ----- To-do (today) -----
   function todayView(wd) {
     var day = getDay(wd), plan = planOf(wd), pd = prevDate(wd), prev = pd ? getDay(pd) : null;
     var stat = function (l, v) { return h('div', null, h('dt', null, l), h('dd', null, v)); }, n = streak(wd);
     var top = h('div', { class: 'top' },
       h('div', null, h('h1', null, fmtDate(wd, true)), h('p', { class: 'dateline' }, day.mark ? [markChip(day.mark), day.mark.note ? ' ' + day.mark.note : null] : (wd !== todayStr() ? (phaseOf(day) === 'running' ? 'Continuing a block locked before midnight' : 'A block locked on this day is still open. Close it to move on to today.') : (targetOf(wd) ? fmtDur(targetOf(wd)) + ' planned, in order.' : 'Nothing planned today.')))),
-      h('dl', { class: 'stats' }, stat('Studied today', fmtDur(studiedMin(day)) + ' of ' + fmtDur(targetOf(wd))), stat('Blocks closed', doneCount(day) + ' of ' + plan.filter(isStudy).length), stat('Streak', n + (n === 1 ? ' day' : ' days'))));
+      h('dl', { class: 'stats' }, stat('Studied today', fmtDur(studiedMin(day)) + ' of ' + fmtDur(targetOf(wd))), stat('Blocks closed', plan.filter(function (b) { var e = day.entries[b.id]; return isStudy(b) && e && e.status === 'done'; }).length + ' of ' + plan.filter(isStudy).length), stat('Streak', n + (n === 1 ? ' day' : ' days'))));
     return [top, missedNote(wd), autoNote(), startPrompt(wd, plan), nowPanel(day, plan, wd, pd, prev), h('div', { class: 'cols' }, todayPanel(day, plan, wd), h('div', { style: 'display:flex;flex-direction:column;gap:22px;min-width:0' }, sitesPanel(), prevPanel(day, pd, prev, wd), upcomingPanel(wd)))];
   }
   // Hour, minute and AM/PM as three lists, so the half of the day is never left to guesswork. Gives 'HH:MM', or '' for none.
@@ -797,20 +851,22 @@
     return h('section', { class: 'panel' }, h('div', { class: 'calhead' }, h('h2', null, 'Today’s blocks'), btn('Change today’s schedule', 'quiet small', function () { editDay(wd); }, !!day.active)),
       st && wd === todayStr() ? (ui.startEdit ? startForm(wd, st) : h('p', { class: 'hint' }, 'Starts at ' + fmtHM(st) + '. A block not locked by its end time is marked missed. ',
         h('button', { class: 'linkbtn', type: 'button', onclick: function () { ui.startEdit = true; ui.startNew = st; render(true); } }, 'Change start time'))) : null,
-      plan.length ? blockRows(day, plan, true, wd) : h('p', { class: 'muted' }, 'Nothing planned.'));
+      plan.length ? blockRows(day, plan, true, wd) : h('p', { class: 'muted' }, 'Nothing planned.'),
+      extraPanel(day, wd, true));
   }
-  function entryList(d, hideNotes) { // blocks marked missed are listed by missedOf, not here
+  function entryList(d, hideNotes, date) { // blocks marked missed are listed by missedOf, not here. date: offer Remove on extra study
     var at = function (k) { return d.entries[k].startedAt || d.entries[k].endedAt || 0; };
     var keys = Object.keys(d.entries || {}).filter(function (k) { return d.entries[k].kind === 'study' && d.entries[k].status !== 'missed'; }).sort(function (a, b) { return at(a) - at(b); });
     return keys.map(function (k) {
       var e = d.entries[k], moved = e.status === 'moved';
-      var pill = e.status === 'done' ? h('span', { class: 'pill done' }, 'Closed · ' + fmtDur(e.minutes))
+      var pill = e.adhoc ? h('span', { class: 'pill done' }, 'Extra · ' + fmtDur(e.minutes)) : e.status === 'done' ? h('span', { class: 'pill done' }, 'Closed · ' + fmtDur(e.minutes))
         : moved ? h('span', { class: 'pill open' }, 'Moved' + (e.movedTo ? ' to ' + fmtDate(e.movedTo) : ''))
         : h('span', { class: 'pill broken' }, 'Broken at ' + (e.spentMin || 0) + ' of ' + e.minutes + ' min');
       return h('div', { class: 'entry' }, h('div', { class: 'head' }, chip(e.track, e.subject), h('span', { class: 'title' }, e.title), pill),
         moved ? h('p', { class: 'text empty' }, 'Rescheduled. Not studied on this day.')
           : hideNotes ? h('p', { class: 'text empty' }, 'Hidden until you write today’s recall.') : (e.learnt ? h('p', { class: 'text' }, e.learnt) : h('p', { class: 'text empty' }, 'No note written.')),
-        (!hideNotes && e.status === 'broken' && e.reason) ? h('p', { class: 'text empty' }, 'Reason for stopping: ' + e.reason) : null);
+        (!hideNotes && e.status === 'broken' && e.reason) ? h('p', { class: 'text empty' }, 'Reason for stopping: ' + e.reason) : null,
+        date && e.adhoc ? removeCtl(date, k) : null);
     });
   }
   function prevPanel(day, pd, prev, wd) {
@@ -838,8 +894,8 @@
       var ds = addDays(wd, -i), d = getDay(ds);
       for (k in d.entries) {
         var e = d.entries[k]; if (e.kind !== 'study') continue;
-        if (e.status === 'done') p.closed++;
-        if (e.status === 'done' || e.status === 'broken') p.due++;
+        if (e.status === 'done' && !e.adhoc) p.closed++;
+        if ((e.status === 'done' || e.status === 'broken') && !e.adhoc) p.due++;
         var m = e.status === 'done' ? e.minutes : (e.spentMin || 0); if (!m) continue;
         var x = subjOf(e.track), key = x ? x.id : '~' + (e.subject || 'Other');
         if (!p.subs[key]) p.subs[key] = { track: e.track, name: x ? x.name : (e.subject || 'Other'), mins: 0 };
@@ -889,10 +945,10 @@
     if (!keys.length) add(list, h('p', { class: 'muted' }, 'No blocks closed yet. Each closed block and its note is listed here by day.'));
     (ui.showAll ? keys : keys.slice(0, 10)).forEach(function (k, idx) {
       var d = getDay(k), open = ui.open[k] != null ? ui.open[k] : idx === 0;
-      var broken = Object.keys(d.entries).filter(function (x) { return d.entries[x].status === 'broken'; }).length, miss = missedOf(k, wd);
+      var broken = Object.keys(d.entries).filter(function (x) { return d.entries[x].status === 'broken'; }).length, miss = missedOf(k, wd), xn = extrasOf(d).length;
       add(list, h('details', { class: 'dayrow', open: open, ontoggle: function (ev) { ui.open[k] = ev.target.open; } },
         h('summary', null, h('span', { class: 'dname' }, fmtDate(k)), h('span', { class: 'dmins' }, fmtDur(studiedMin(d)) + ' of ' + fmtDur((S.days[k] && S.days[k].target) || targetOf(k) || 240)),
-          hasEntries(d) ? h('span', { class: 'pill done' }, doneCount(d) + ' closed') : null, broken ? h('span', { class: 'pill broken' }, broken + ' broken') : null,
+          hasEntries(d) && (doneCount(d) > xn || !xn) ? h('span', { class: 'pill done' }, (doneCount(d) - xn) + ' closed') : null, xn ? h('span', { class: 'pill done' }, xn + ' extra') : null, broken ? h('span', { class: 'pill broken' }, broken + ' broken') : null,
           miss.length ? h('span', { class: 'pill broken' }, missedLabel(k, miss)) : null, d.mark ? markChip(d.mark) : null),
         h('div', { class: 'body' }, d.recall ? h('div', { class: 'entry' }, h('div', { class: 'head' }, h('span', { class: 'title' }, 'Recall of ' + (d.recall.about ? fmtDate(d.recall.about) : 'the day before'))), h('p', { class: 'text' }, d.recall.text)) : null, entryList(d, false),
           miss.map(function (b) { return h('div', { class: 'entry' }, h('div', { class: 'head' }, chip(b.track), h('span', { class: 'title' }, b.title), h('span', { class: 'pill broken' }, 'Missed · ' + fmtDur(b.minutes))), h('p', { class: 'text empty' }, k === todayStr() ? 'Not locked in its planned time.' : 'Not locked that day.')); }))));
@@ -902,7 +958,7 @@
   }
 
   // ----- Calendar -----
-  function selectDay(date) { ui.calSel = date; var m = getDay(date).mark; ui.mark = { type: m ? m.type : '', note: m ? (m.note || '') : '' }; ui.dayEdit = null; }
+  function selectDay(date) { ui.calSel = date; var m = getDay(date).mark; ui.mark = { type: m ? m.type : '', note: m ? (m.note || '') : '' }; ui.dayEdit = null; if (ui.extra && ui.extra.date !== date) ui.extra = null; ui.extraDel = null; }
   function editDay(date) {
     ui.view = 'calendar'; ui.calMonth = date.slice(0, 7); selectDay(date);
     var d = getDay(date); ui.dayEdit = { date: date, blocks: clone(planOf(date).filter(function (b) { return !d.entries[b.id] && !(d.active && d.active.id === b.id); })) };
@@ -967,7 +1023,8 @@
         past ? null : h('div', { class: 'row' }, btn('Change this day’s schedule', 'quiet small', function () { editDay(date); }, !!d.active),
           custom ? btn('Use the weekly schedule again', 'quiet small', function () { mutateDay(date, function (x) { x.plan = null; }); }) : null)]);
     }
-    if (entryList(d, false).length || d.recall) add(p, [h('h2', null, 'Log'), d.recall ? h('div', { class: 'recallbox' }, h('span', { class: 'eyebrow' }, 'Recall written that day'), h('p', { class: 'text' }, d.recall.text)) : null, h('div', null, entryList(d, false))]);
+    if (entryList(d, false).length || d.recall) add(p, [h('h2', null, 'Log'), d.recall ? h('div', { class: 'recallbox' }, h('span', { class: 'eyebrow' }, 'Recall written that day'), h('p', { class: 'text' }, d.recall.text)) : null, h('div', null, entryList(d, false, date))]);
+    if (date <= wd) add(p, extraPanel(d, date, false));
     return p;
   }
 
@@ -1665,7 +1722,7 @@
       if (S.screen !== 'app') return;
       if (document.hidden) { flushNotes(); return; }
       checkBuild();
-      var editing = ui.dayEdit || ui.weekDirty || notesDirty || /^(TEXTAREA|INPUT|SELECT)$/.test((document.activeElement || {}).tagName || '');
+      var editing = ui.dayEdit || ui.extra || ui.weekDirty || notesDirty || /^(TEXTAREA|INPUT|SELECT)$/.test((document.activeElement || {}).tagName || '');
       if (pending || editing) { render(); return; }
       reload().then(function () { render(); }, function () {}); // pick up changes made on another device
     });
